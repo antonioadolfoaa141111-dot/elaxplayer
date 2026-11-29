@@ -87,8 +87,8 @@ jobs:
           MAIN_ACT=$(find android/app/src/main/kotlin -name "MainActivity.kt" | head -n 1 || true)
           if [ -n "$MAIN_ACT" ]; then
             PKG_LINE=$(head -n 1 "$MAIN_ACT")
-            cat << EOF > "$MAIN_ACT"
-          $PKG_LINE
+            echo "$PKG_LINE" > "$MAIN_ACT"
+            cat << 'EOF' >> "$MAIN_ACT"
 
           import android.content.ContentValues
           import android.content.Context
@@ -115,6 +115,7 @@ jobs:
           import java.net.HttpURLConnection
           import java.net.URI
           import java.net.URL
+          import java.util.concurrent.Callable
           import java.util.concurrent.ConcurrentHashMap
           import java.util.concurrent.Executors
           import java.util.concurrent.Future
@@ -321,7 +322,7 @@ jobs:
                           val workers = ArrayList<Future<*>>()
 
                           for (w in 0 until 3) {
-                              workers.add(pool.submit {
+                              workers.add(pool.submit(Runnable {
                                   val raf = RandomAccessFile(destFile, "rw")
                                   try {
                                       val buf = ByteArray(16384)
@@ -418,7 +419,7 @@ jobs:
                                   } finally {
                                       try { raf.close() } catch (_: Exception) {}
                                   }
-                              })
+                              }))
                           }
 
                           // Vigilar bloqueo global (stall watchdog: 8 segundos sin avanzar => abortar rapido)
@@ -624,7 +625,7 @@ jobs:
                                   val futures = ArrayList<Future<ByteArray?>>()
                                   for (idx in start until end) {
                                       val segUrl = segments[idx].toString()
-                                      futures.add(pool.submit<ByteArray?> {
+                                      futures.add(pool.submit(Callable<ByteArray?> {
                                           var data: ByteArray? = null
                                           for (att in 0 until 3) {
                                               if (cancelFlag.get()) break
@@ -632,7 +633,7 @@ jobs:
                                               if (data != null && data.isNotEmpty()) break
                                           }
                                           data
-                                      })
+                                      }))
                                   }
 
                                   for (f in futures) {
