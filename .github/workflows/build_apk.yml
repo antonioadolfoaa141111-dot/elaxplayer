@@ -108,19 +108,25 @@ jobs:
           import com.ryanheise.audioservice.AudioServiceActivity
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
+          import okhttp3.Call
+          import okhttp3.ConnectionPool
+          import okhttp3.OkHttpClient
+          import okhttp3.Protocol
+          import okhttp3.Request
           import java.io.ByteArrayOutputStream
           import java.io.File
           import java.io.FileOutputStream
-          import java.io.RandomAccessFile
-          import java.net.HttpURLConnection
           import java.net.URI
-          import java.net.URL
           import java.util.concurrent.Callable
           import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.CopyOnWriteArrayList
           import java.util.concurrent.Executors
           import java.util.concurrent.Future
+          import java.util.concurrent.ScheduledFuture
+          import java.util.concurrent.TimeUnit
           import java.util.concurrent.atomic.AtomicBoolean
           import java.util.concurrent.atomic.AtomicLong
+          import java.util.concurrent.atomic.AtomicReference
           import kotlin.math.min
           import kotlin.math.roundToInt
 
@@ -133,7 +139,52 @@ jobs:
 
               private val mainHandler = Handler(Looper.getMainLooper())
               private val dlExecutor = Executors.newCachedThreadPool()
+              private val watchdogExecutor = Executors.newScheduledThreadPool(2)
               private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
+              private val activeCallsById = ConcurrentHashMap<String, CopyOnWriteArrayList<Call>>()
+
+              private val okHttpDirect: OkHttpClient by lazy {
+                  OkHttpClient.Builder()
+                      .connectTimeout(10, TimeUnit.SECONDS)
+                      .readTimeout(10, TimeUnit.SECONDS)
+                      .writeTimeout(10, TimeUnit.SECONDS)
+                      .followRedirects(true)
+                      .followSslRedirects(true)
+                      .retryOnConnectionFailure(true)
+                      .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+                      .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
+                      .build()
+              }
+
+              private val okHttpHls: OkHttpClient by lazy {
+                  okHttpDirect.newBuilder()
+                      .connectTimeout(9, TimeUnit.SECONDS)
+                      .readTimeout(10, TimeUnit.SECONDS)
+                      .callTimeout(18, TimeUnit.SECONDS)
+                      .build()
+              }
+
+              private fun registerCall(id: String, call: Call) {
+                  var list = activeCallsById[id]
+                  if (list == null) {
+                      val created = CopyOnWriteArrayList<Call>()
+                      val existing = activeCallsById.putIfAbsent(id, created)
+                      list = existing ?: created
+                  }
+                  list.add(call)
+              }
+
+              private fun unregisterCall(id: String, call: Call) {
+                  activeCallsById[id]?.remove(call)
+              }
+
+              private fun cancelAllCalls(id: String) {
+                  val list = activeCallsById[id] ?: return
+                  for (c in list) {
+                      try { c.cancel() } catch (_: Exception) {}
+                  }
+                  list.clear()
+              }
 
               private fun emitDownloadProgress(
                   id: String,
@@ -158,54 +209,54 @@ jobs:
                   }
               }
 
-              private fun openNativeConnection(
+              private fun buildOkRequest(
                   rawUrl: String,
                   headers: Map<String, String>,
-                  connectMs: Int = 8000,
-                  readMs: Int = 8000
-              ): HttpURLConnection {
-                  val conn = URL(rawUrl).openConnection() as HttpURLConnection
-                  conn.instanceFollowRedirects = true
-                  conn.connectTimeout = connectMs
-                  conn.readTimeout = readMs
-                  conn.useCaches = false
-                  conn.setRequestProperty("Accept-Encoding", "identity")
-                  conn.setRequestProperty("Connection", "keep-alive")
+                  rangeHeader: String? = null
+              ): Request {
+                  val rb = Request.Builder()
+                      .url(rawUrl)
+                      .header("Accept-Encoding", "identity")
                   for ((k, v) in headers) {
                       if (k.isNotEmpty() && v.isNotEmpty()) {
-                          conn.setRequestProperty(k, v)
+                          rb.header(k, v)
                       }
                   }
-                  return conn
+                  if (rangeHeader != null && rangeHeader.isNotEmpty()) {
+                      rb.header("Range", rangeHeader)
+                  }
+                  return rb.build()
               }
 
-              private fun fetchBytesNative(
+              private fun fetchBytesOkHttp(
+                  id: String,
                   rawUrl: String,
                   headers: Map<String, String>,
-                  cancelFlag: AtomicBoolean,
-                  timeoutMs: Int = 9000
+                  cancelFlag: AtomicBoolean
               ): ByteArray? {
-                  var conn: HttpURLConnection? = null
+                  if (cancelFlag.get()) return null
+                  val req = buildOkRequest(rawUrl, headers)
+                  val call = okHttpHls.newCall(req)
+                  registerCall(id, call)
                   return try {
-                      if (cancelFlag.get()) return null
-                      conn = openNativeConnection(rawUrl, headers, timeoutMs, timeoutMs)
-                      val code = conn.responseCode
-                      if (code != 200 && code != 206) return null
-                      val out = ByteArrayOutputStream()
-                      val buf = ByteArray(16384)
-                      conn.inputStream.use { inp ->
-                          while (true) {
-                              if (cancelFlag.get()) return null
-                              val n = inp.read(buf)
-                              if (n <= 0) break
-                              out.write(buf, 0, n)
+                      call.execute().use { resp ->
+                          if (resp.code != 200 && resp.code != 206) return null
+                          val body = resp.body ?: return null
+                          val out = ByteArrayOutputStream()
+                          val buf = ByteArray(16384)
+                          body.byteStream().use { inp ->
+                              while (!cancelFlag.get()) {
+                                  val n = inp.read(buf)
+                                  if (n <= 0) break
+                                  out.write(buf, 0, n)
+                              }
                           }
+                          if (cancelFlag.get()) null else out.toByteArray()
                       }
-                      out.toByteArray()
                   } catch (_: Exception) {
                       null
                   } finally {
-                      try { conn?.disconnect() } catch (_: Exception) {}
+                      unregisterCall(id, call)
                   }
               }
 
@@ -265,263 +316,281 @@ jobs:
                   return out.toByteArray()
               }
 
-              private fun runNativeDirectDownload(
+              private fun runResumableDirectDownload(
                   id: String,
                   rawUrl: String,
                   headers: Map<String, String>,
                   destPath: String,
                   knownLength: Long,
                   isGoogleVideo: Boolean,
+                  resumeFromFile: Boolean,
+                  stageLabel: String,
                   cancelFlag: AtomicBoolean
               ): Map<String, Any> {
                   val destFile = File(destPath)
-                  val totalReceived = AtomicLong(0L)
-                  val startedMs = System.currentTimeMillis()
-                  var lastEmitMs = 0L
-
-                  fun maybeEmit(total: Long, stage: String) {
-                      val now = System.currentTimeMillis()
-                      if (now - lastEmitMs >= 180L) {
-                          lastEmitMs = now
-                          val rec = totalReceived.get()
-                          val elapsedSec = ((now - startedMs).coerceAtLeast(300L)) / 1000.0
-                          val spd = (rec / elapsedSec).toLong()
-                          val prog = if (total > 0L) {
-                              (rec.toDouble() / total.toDouble()).coerceIn(0.02, 0.96)
-                          } else {
-                              (rec.toDouble() / (4.0 * 1024.0 * 1024.0)).coerceIn(0.02, 0.90)
-                          }
-                          emitDownloadProgress(id, prog, rec, total, spd, stage)
-                      }
+                  if (!resumeFromFile && destFile.exists()) {
+                      try { destFile.delete() } catch (_: Exception) {}
                   }
 
-                  // Modo A: Descarga paralela por bloques de 320 KB (3 hilos nativos) cuando conocemos el tamaño
-                  val useParallel = knownLength in 32768L..(45L * 1024L * 1024L)
-                  if (useParallel) {
-                      val chunkSize = 320L * 1024L
-                      val chunkRanges = ArrayList<Pair<Long, Long>>()
-                      var pos = 0L
-                      while (pos < knownLength) {
-                          val end = min(pos + chunkSize - 1L, knownLength - 1L)
-                          chunkRanges.add(Pair(pos, end))
-                          pos = end + 1L
+                  var offset = if (resumeFromFile && destFile.exists()) destFile.length() else 0L
+                  var targetTotal = knownLength
+                  var chunkSize = 512L * 1024L
+                  var useQueryRange = false
+                  var reqNum = 0
+                  var noProgressStreak = 0
+                  var lastErr = "Error de red"
+
+                  val sessionStartMs = System.currentTimeMillis()
+                  val sessionStartBytes = offset
+                  var lastEmitMs = 0L
+
+                  fun emitNow(force: Boolean = false) {
+                      val now = System.currentTimeMillis()
+                      if (!force && now - lastEmitMs < 180L) return
+                      lastEmitMs = now
+                      val elapsedSec = ((now - sessionStartMs).coerceAtLeast(300L)) / 1000.0
+                      val deltaBytes = (offset - sessionStartBytes).coerceAtLeast(0L)
+                      val spd = (deltaBytes / elapsedSec).toLong()
+                      val prog = if (targetTotal > 0L) {
+                          (offset.toDouble() / targetTotal.toDouble()).coerceIn(0.02, 0.96)
+                      } else {
+                          (offset.toDouble() / (4.0 * 1024.0 * 1024.0)).coerceIn(0.02, 0.90)
+                      }
+                      emitDownloadProgress(id, prog, offset, targetTotal, spd, stageLabel)
+                  }
+
+                  try {
+                      // Si ya tenemos el archivo completo en disco, listo
+                      if (targetTotal > 4096L && offset >= (targetTotal * 98L / 100L)) {
+                          return mapOf("ok" to true, "bytes" to offset, "total" to targetTotal)
                       }
 
-                      val aborted = AtomicBoolean(false)
-                      val failedReason = ConcurrentHashMap<String, String>()
-                      val lastByteTime = AtomicLong(System.currentTimeMillis())
+                      FileOutputStream(destFile, offset > 0L).use { fos ->
+                          val buf = ByteArray(16384)
+                          val maxRequests = 64
 
-                      try {
-                          if (destFile.exists()) destFile.delete()
-                          val preAlloc = RandomAccessFile(destFile, "rw")
-                          preAlloc.setLength(knownLength)
-                          preAlloc.close()
+                          while (!cancelFlag.get() && reqNum < maxRequests) {
+                              if (targetTotal > 0L && offset >= targetTotal) {
+                                  break
+                              }
+                              reqNum++
 
-                          val pool = Executors.newFixedThreadPool(3)
-                          val nextIdx = java.util.concurrent.atomic.AtomicInteger(0)
-                          val workers = ArrayList<Future<*>>()
+                              val reqEnd = if (targetTotal > 0L) {
+                                  min(offset + chunkSize - 1L, targetTotal - 1L)
+                              } else {
+                                  offset + chunkSize - 1L
+                              }
+                              val expectedChunkLen = (reqEnd - offset) + 1L
 
-                          for (w in 0 until 3) {
-                              workers.add(pool.submit(Runnable {
-                                  val raf = RandomAccessFile(destFile, "rw")
-                                  try {
-                                      val buf = ByteArray(16384)
-                                      while (!cancelFlag.get() && !aborted.get()) {
-                                          val idx = nextIdx.getAndIncrement()
-                                          if (idx >= chunkRanges.size) break
-                                          val range = chunkRanges[idx]
-                                          val rStart = range.first
-                                          val rEnd = range.second
-                                          val expectedLen = (rEnd - rStart) + 1L
+                              val reqUrl: String
+                              val rangeHdr: String?
+                              if (isGoogleVideo && useQueryRange && !rawUrl.contains("range=")) {
+                                  val sep = if (rawUrl.contains("?")) "&" else "?"
+                                  reqUrl = rawUrl + sep + "range=" + offset + "-" + reqEnd + "&rn=" + reqNum
+                                  rangeHdr = null
+                              } else {
+                                  reqUrl = rawUrl
+                                  rangeHdr = if (targetTotal > 0L || offset > 0L) {
+                                      "bytes=" + offset + "-" + reqEnd
+                                  } else {
+                                      "bytes=0-" + reqEnd
+                                  }
+                              }
 
-                                          var chunkOk = false
-                                          var attempt = 0
-                                          while (attempt < 3 && !cancelFlag.get() && !aborted.get() && !chunkOk) {
-                                              attempt++
-                                              var conn: HttpURLConnection? = null
-                                              var writtenThisAttempt = 0L
-                                              try {
-                                                  val chunkUrl = if (isGoogleVideo && !rawUrl.contains("range=")) {
-                                                      val sep = if (rawUrl.contains("?")) "&" else "?"
-                                                      rawUrl + sep + "range=" + rStart + "-" + rEnd
+                              val request = buildOkRequest(reqUrl, headers, rangeHdr)
+                              val call = okHttpDirect.newCall(request)
+                              registerCall(id, call)
+
+                              val callRef = AtomicReference<Call?>(call)
+                              val lastByteTime = AtomicLong(System.currentTimeMillis())
+                              val chunkStartMs = System.currentTimeMillis()
+                              val stalledByWatchdog = AtomicBoolean(false)
+
+                              val watchdog: ScheduledFuture<*> = watchdogExecutor.scheduleAtFixedRate({
+                                  val now = System.currentTimeMillis()
+                                  if (cancelFlag.get() ||
+                                      (now - lastByteTime.get() > 7000L) ||
+                                      (now - chunkStartMs > 22000L)
+                                  ) {
+                                      if (!cancelFlag.get()) {
+                                          stalledByWatchdog.set(true)
+                                      }
+                                      try { callRef.get()?.cancel() } catch (_: Exception) {}
+                                  }
+                              }, 1000L, 500L, TimeUnit.MILLISECONDS)
+
+                              val offsetBefore = offset
+                              var gotFullEof = false
+
+                              try {
+                                  call.execute().use { resp ->
+                                      val code = resp.code
+                                      if (code == 416 && offset > 4096L) {
+                                          // Range Not Satisfiable cuando ya bajamos el archivo entero
+                                          gotFullEof = true
+                                      } else if (code != 200 && code != 206) {
+                                          lastErr = "HTTP " + code
+                                          if (isGoogleVideo && !useQueryRange && (code == 400 || code == 403)) {
+                                              useQueryRange = true
+                                          }
+                                      } else {
+                                          val ct = (resp.header("Content-Type") ?: "").lowercase()
+                                          if (ct.contains("html") || ct.contains("json") || ct.contains("xml") || ct.contains("javascript")) {
+                                              lastErr = "NoAudio"
+                                              noProgressStreak = 99
+                                          } else {
+                                              // Extraer tamaño total real desde Content-Range (bytes X-Y/TOTAL)
+                                              val cr = resp.header("Content-Range") ?: ""
+                                              val mTotal = Regex("/(\\d+)$").find(cr)
+                                              if (mTotal != null) {
+                                                  val parsedTotal = mTotal.groupValues[1].toLongOrNull() ?: -1L
+                                                  if (parsedTotal > 0L) targetTotal = parsedTotal
+                                              } else if (code == 200 && !useQueryRange && offset == 0L) {
+                                                  val cLen = resp.body?.contentLength() ?: -1L
+                                                  if (cLen > 4096L && cLen > targetTotal) {
+                                                      targetTotal = cLen
+                                                  }
+                                              }
+
+                                              // Proteccion anti-corrupcion: si pedimos Range con offset > 0 pero el servidor ignoro Range y devolvio 200 completo
+                                              if (code == 200 && offset > 0L && !(isGoogleVideo && useQueryRange)) {
+                                                  if (isGoogleVideo && !useQueryRange) {
+                                                      useQueryRange = true
+                                                      lastErr = "SwitchRange"
                                                   } else {
-                                                      rawUrl
+                                                      lastErr = "NoRange200"
+                                                      noProgressStreak = 99
                                                   }
-                                                  conn = openNativeConnection(chunkUrl, headers, 8000, 8000)
-                                                  if (!isGoogleVideo || rawUrl.contains("range=")) {
-                                                      conn.setRequestProperty("Range", "bytes=" + rStart + "-" + rEnd)
-                                                  }
-                                                  val code = conn.responseCode
-                                                  if (code != 200 && code != 206) {
-                                                      failedReason["err"] = "HTTP " + code
-                                                      continue
-                                                  }
-                                                  val ct = (conn.contentType ?: "").lowercase()
-                                                  if (ct.contains("html") || ct.contains("json") || ct.contains("xml")) {
-                                                      failedReason["err"] = "BadType"
-                                                      aborted.set(true)
-                                                      break
-                                                  }
+                                              } else {
+                                                  val body = resp.body
+                                                  if (body != null) {
+                                                      var writtenThisCall = 0L
+                                                      var checkedHead = (offset > 0L)
+                                                      val limitThisCall = if (code == 200 && !useQueryRange && offset == 0L) {
+                                                          // Servidor envio el archivo entero en un solo 200 OK: leer hasta donde llegue o hasta watchdog
+                                                          Long.MAX_VALUE
+                                                      } else {
+                                                          expectedChunkLen
+                                                      }
 
-                                                  var writeOffset = rStart
-                                                  var checkedFirst = false
-                                                  val chunkStartMs = System.currentTimeMillis()
-                                                  conn.inputStream.use { inp ->
-                                                      while (!cancelFlag.get() && !aborted.get()) {
-                                                          val n = inp.read(buf)
-                                                          if (n <= 0) break
-                                                          if (!checkedFirst && rStart == 0L) {
-                                                              checkedFirst = true
-                                                              val b0 = buf[0].toInt() and 0xFF
-                                                              if (b0 == 0x3C || b0 == 0x7B) {
-                                                                  failedReason["err"] = "HTML"
-                                                                  aborted.set(true)
+                                                      body.byteStream().use { inp ->
+                                                          while (!cancelFlag.get()) {
+                                                              val n = inp.read(buf)
+                                                              if (n <= 0) {
+                                                                  if (code == 200 && !useQueryRange && offset == 0L && writtenThisCall > 4096L) {
+                                                                      gotFullEof = true
+                                                                  } else if (targetTotal <= 0L && writtenThisCall < expectedChunkLen) {
+                                                                      gotFullEof = true
+                                                                  }
+                                                                  break
+                                                              }
+                                                              if (!checkedHead) {
+                                                                  checkedHead = true
+                                                                  val b0 = buf[0].toInt() and 0xFF
+                                                                  if (b0 == 0x3C || b0 == 0x7B) {
+                                                                      lastErr = "HTML"
+                                                                      noProgressStreak = 99
+                                                                      break
+                                                                  }
+                                                              }
+                                                              val toWrite = if (limitThisCall == Long.MAX_VALUE) {
+                                                                  n
+                                                              } else {
+                                                                  min(n.toLong(), limitThisCall - writtenThisCall).toInt()
+                                                              }
+                                                              if (toWrite <= 0) break
+                                                              fos.write(buf, 0, toWrite)
+                                                              writtenThisCall += toWrite.toLong()
+                                                              offset += toWrite.toLong()
+                                                              lastByteTime.set(System.currentTimeMillis())
+                                                              emitNow(false)
+                                                              if (limitThisCall != Long.MAX_VALUE && writtenThisCall >= limitThisCall) {
                                                                   break
                                                               }
                                                           }
-                                                          val toWrite = min(n.toLong(), expectedLen - writtenThisAttempt).toInt()
-                                                          if (toWrite <= 0) break
-                                                          raf.seek(writeOffset)
-                                                          raf.write(buf, 0, toWrite)
-                                                          writeOffset += toWrite
-                                                          writtenThisAttempt += toWrite
-                                                          totalReceived.addAndGet(toWrite.toLong())
-                                                          lastByteTime.set(System.currentTimeMillis())
-                                                          maybeEmit(knownLength, "Descargando")
-
-                                                          // Watchdog por bloque: si un bloque de 320KB tarda > 12s, reiniciar socket
-                                                          if (System.currentTimeMillis() - chunkStartMs > 12000L && writtenThisAttempt < expectedLen) {
-                                                              throw Exception("Chunk lento")
-                                                          }
                                                       }
+                                                      fos.flush()
                                                   }
-                                                  if (writtenThisAttempt >= expectedLen - 64L) {
-                                                      chunkOk = true
-                                                  } else {
-                                                      // Descontar bytes parciales de este intento antes de reintentar
-                                                      totalReceived.addAndGet(-writtenThisAttempt)
-                                                  }
-                                              } catch (e: Exception) {
-                                                  if (writtenThisAttempt > 0L) {
-                                                      totalReceived.addAndGet(-writtenThisAttempt)
-                                                  }
-                                                  failedReason["err"] = e.message ?: "err"
-                                              } finally {
-                                                  try { conn?.disconnect() } catch (_: Exception) {}
                                               }
                                           }
-
-                                          if (!chunkOk) {
-                                              aborted.set(true)
-                                              break
-                                          }
                                       }
-                                  } finally {
-                                      try { raf.close() } catch (_: Exception) {}
                                   }
-                              }))
-                          }
+                              } catch (e: Exception) {
+                                  try { fos.flush() } catch (_: Exception) {}
+                                  if (stalledByWatchdog.get()) {
+                                      lastErr = "Stall"
+                                      if (isGoogleVideo) {
+                                          useQueryRange = !useQueryRange
+                                      }
+                                  } else if (!cancelFlag.get()) {
+                                      lastErr = e.message ?: "IO"
+                                  }
+                              } finally {
+                                  watchdog.cancel(false)
+                                  callRef.set(null)
+                                  unregisterCall(id, call)
+                              }
 
-                          // Vigilar bloqueo global (stall watchdog: 8 segundos sin avanzar => abortar rapido)
-                          while (workers.any { !it.isDone }) {
                               if (cancelFlag.get()) {
-                                  aborted.set(true)
+                                  return mapOf("ok" to false, "partialBytes" to offset, "total" to targetTotal, "error" to "Cancelada")
+                              }
+
+                              val gained = offset - offsetBefore
+                              val chunkElapsedMs = (System.currentTimeMillis() - chunkStartMs).coerceAtLeast(100L)
+
+                              if (gotFullEof) {
                                   break
                               }
-                              if (System.currentTimeMillis() - lastByteTime.get() > 8000L) {
-                                  failedReason["err"] = "Stall"
-                                  aborted.set(true)
-                                  break
-                              }
-                              Thread.sleep(250L)
-                          }
 
-                          pool.shutdownNow()
-                          for (f in workers) {
-                              try { f.get() } catch (_: Exception) {}
-                          }
-
-                          if (!cancelFlag.get() && !aborted.get() && destFile.exists() && destFile.length() >= (knownLength * 95L / 100L)) {
-                              return mapOf("ok" to true, "bytes" to destFile.length())
-                          }
-                      } catch (_: Exception) {
-                      }
-                      if (destFile.exists()) {
-                          try { destFile.delete() } catch (_: Exception) {}
-                      }
-                      if (cancelFlag.get()) {
-                          return mapOf("ok" to false, "error" to "Cancelada")
-                      }
-                  }
-
-                  // Modo B: Descarga directa nativa con watchdog estricto de velocidad (si se traba 6s, corta y pasa al siguiente motor)
-                  totalReceived.set(0L)
-                  var conn: HttpURLConnection? = null
-                  try {
-                      if (destFile.exists()) destFile.delete()
-                      conn = openNativeConnection(rawUrl, headers, 9000, 8000)
-                      val code = conn.responseCode
-                      if (code != 200 && code != 206) {
-                          return mapOf("ok" to false, "error" to ("HTTP " + code))
-                      }
-                      val ct = (conn.contentType ?: "").lowercase()
-                      if (ct.contains("html") || ct.contains("json") || ct.contains("xml")) {
-                          return mapOf("ok" to false, "error" to "Contenido no es audio")
-                      }
-                      val respLen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) conn.contentLengthLong else conn.contentLength.toLong()
-                      val targetTotal = if (respLen > 0L) respLen else knownLength
-
-                      val buf = ByteArray(16384)
-                      var checkedHead = false
-                      var windowStartMs = System.currentTimeMillis()
-                      var windowBytes = 0L
-
-                      FileOutputStream(destFile).use { fos ->
-                          conn.inputStream.use { inp ->
-                              while (!cancelFlag.get()) {
-                                  val n = inp.read(buf)
-                                  if (n <= 0) break
-                                  if (!checkedHead) {
-                                      checkedHead = true
-                                      val b0 = buf[0].toInt() and 0xFF
-                                      if (b0 == 0x3C || b0 == 0x7B) {
-                                          return mapOf("ok" to false, "error" to "HTML/JSON")
-                                      }
+                              if (gained >= 16384L) {
+                                  noProgressStreak = 0
+                                  emitNow(true)
+                                  // Ajustar tamaño de bloque segun velocidad real de la red
+                                  if (!stalledByWatchdog.get() && chunkElapsedMs < 2500L && gained >= chunkSize - 1024L) {
+                                      chunkSize = min(1024L * 1024L, chunkSize + 256L * 1024L)
+                                  } else if (stalledByWatchdog.get() || chunkElapsedMs > 9000L) {
+                                      chunkSize = 384L * 1024L
                                   }
-                                  fos.write(buf, 0, n)
-                                  totalReceived.addAndGet(n.toLong())
-                                  windowBytes += n.toLong()
-                                  maybeEmit(targetTotal, "Descargando")
-
-                                  val now = System.currentTimeMillis()
-                                  if (now - windowStartMs >= 6000L) {
-                                      // Si en 6 segundos bajo menos de 24 KB (~4 KB/s), esta frenado por YouTube: abortar y cambiar de motor
-                                      if (windowBytes < 24576L) {
-                                          return mapOf("ok" to false, "error" to "Velocidad frenada")
-                                      }
-                                      windowStartMs = now
-                                      windowBytes = 0L
+                              } else {
+                                  noProgressStreak++
+                                  if (isGoogleVideo && noProgressStreak == 1) {
+                                      useQueryRange = !useQueryRange
                                   }
+                                  if (noProgressStreak >= 2) {
+                                      break
+                                  }
+                                  try { Thread.sleep(300L) } catch (_: Exception) {}
                               }
                           }
                           fos.flush()
                       }
 
                       if (cancelFlag.get()) {
-                          try { destFile.delete() } catch (_: Exception) {}
-                          return mapOf("ok" to false, "error" to "Cancelada")
+                          return mapOf("ok" to false, "partialBytes" to offset, "total" to targetTotal, "error" to "Cancelada")
                       }
-                      val finalLen = destFile.length()
-                      if (finalLen > 4096L && (targetTotal <= 0L || finalLen >= (targetTotal * 92L / 100L))) {
-                          return mapOf("ok" to true, "bytes" to finalLen)
+
+                      val finalLen = if (destFile.exists()) destFile.length() else 0L
+                      val isComplete = finalLen > 4096L && (targetTotal <= 0L || finalLen >= (targetTotal * 97L / 100L))
+                      if (isComplete) {
+                          emitNow(true)
+                          return mapOf("ok" to true, "bytes" to finalLen, "total" to targetTotal)
                       }
-                      try { destFile.delete() } catch (_: Exception) {}
-                      return mapOf("ok" to false, "error" to "Descarga incompleta")
+
+                      // NO borrar destFile! Devolver partialBytes para que Dart pueda refrescar el enlace y continuar desde el mismo porcentaje
+                      return mapOf(
+                          "ok" to false,
+                          "partialBytes" to finalLen,
+                          "total" to targetTotal,
+                          "error" to lastErr
+                      )
                   } catch (e: Exception) {
-                      try { destFile.delete() } catch (_: Exception) {}
-                      return mapOf("ok" to false, "error" to (e.message ?: "Error de red"))
-                  } finally {
-                      try { conn?.disconnect() } catch (_: Exception) {}
+                      val partial = if (destFile.exists()) destFile.length() else 0L
+                      return mapOf(
+                          "ok" to false,
+                          "partialBytes" to partial,
+                          "total" to targetTotal,
+                          "error" to (e.message ?: "Error")
+                      )
                   }
               }
 
@@ -536,8 +605,8 @@ jobs:
                   val startedMs = System.currentTimeMillis()
                   try {
                       var currentUri = URI(rawUrl)
-                      val masterBytes = fetchBytesNative(rawUrl, headers, cancelFlag, 9000)
-                          ?: return mapOf("ok" to false, "error" to "HLS master fail")
+                      val masterBytes = fetchBytesOkHttp(id, rawUrl, headers, cancelFlag)
+                          ?: return mapOf("ok" to false, "error" to "HLS master")
                       var playlistText = String(masterBytes, Charsets.UTF_8)
                       if (!playlistText.contains("#EXTM3U")) {
                           return mapOf("ok" to false, "error" to "No M3U8")
@@ -574,8 +643,8 @@ jobs:
                           val targetRel = chosenAudioUri ?: fallbackUri
                               ?: return mapOf("ok" to false, "error" to "Sin pista HLS")
                           currentUri = currentUri.resolve(targetRel)
-                          val mediaBytes = fetchBytesNative(currentUri.toString(), headers, cancelFlag, 9000)
-                              ?: return mapOf("ok" to false, "error" to "HLS media fail")
+                          val mediaBytes = fetchBytesOkHttp(id, currentUri.toString(), headers, cancelFlag)
+                              ?: return mapOf("ok" to false, "error" to "HLS media")
                           playlistText = String(mediaBytes, Charsets.UTF_8)
                       }
 
@@ -594,7 +663,7 @@ jobs:
                           }
                       }
                       if (segments.isEmpty()) {
-                          return mapOf("ok" to false, "error" to "HLS sin segmentos")
+                          return mapOf("ok" to false, "error" to "HLS vacío")
                       }
 
                       if (destFile.exists()) destFile.delete()
@@ -602,20 +671,20 @@ jobs:
                       var totalWritten = 0L
                       var checkedFormat = false
                       var isMpegTs = false
-                      val pool = Executors.newFixedThreadPool(4)
+                      val pool = Executors.newFixedThreadPool(2)
 
                       try {
                           FileOutputStream(destFile).use { fos ->
                               if (initMapUri != null) {
-                                  val initData = fetchBytesNative(initMapUri.toString(), headers, cancelFlag, 9000)
-                                      ?: return mapOf("ok" to false, "error" to "HLS init fail")
+                                  val initData = fetchBytesOkHttp(id, initMapUri.toString(), headers, cancelFlag)
+                                      ?: return mapOf("ok" to false, "error" to "HLS init")
                                   fos.write(initData)
                                   totalWritten += initData.size.toLong()
                                   checkedFormat = true
                                   detectedExt = "m4a"
                               }
 
-                              val batchSize = 4
+                              val batchSize = 2
                               var start = 0
                               while (start < segments.size) {
                                   if (cancelFlag.get()) {
@@ -629,17 +698,23 @@ jobs:
                                           var data: ByteArray? = null
                                           for (att in 0 until 3) {
                                               if (cancelFlag.get()) break
-                                              data = fetchBytesNative(segUrl, headers, cancelFlag, 8000)
+                                              data = fetchBytesOkHttp(id, segUrl, headers, cancelFlag)
                                               if (data != null && data.isNotEmpty()) break
+                                              try { Thread.sleep(250L) } catch (_: Exception) {}
                                           }
                                           data
                                       }))
                                   }
 
                                   for (f in futures) {
-                                      val segBytes = f.get()
+                                      val segBytes = try {
+                                          f.get(22, TimeUnit.SECONDS)
+                                      } catch (_: Exception) {
+                                          null
+                                      }
                                       if (segBytes == null || segBytes.isEmpty()) {
-                                          return mapOf("ok" to false, "error" to "Segmento HLS fallido")
+                                          cancelAllCalls(id)
+                                          return mapOf("ok" to false, "error" to "Segmento HLS")
                                       }
                                       if (!checkedFormat) {
                                           checkedFormat = true
@@ -681,7 +756,7 @@ jobs:
 
                       if (totalWritten < 4096L) {
                           try { destFile.delete() } catch (_: Exception) {}
-                          return mapOf("ok" to false, "error" to "HLS vacío")
+                          return mapOf("ok" to false, "error" to "HLS corto")
                       }
                       return mapOf("ok" to true, "ext" to detectedExt, "bytes" to totalWritten)
                   } catch (e: Exception) {
@@ -782,6 +857,8 @@ jobs:
                               val destPath = call.argument<String>("destPath") ?: ""
                               val contentLen = call.argument<Number>("contentLength")?.toLong() ?: -1L
                               val isGv = call.argument<Boolean>("isGoogleVideo") ?: false
+                              val resumeFile = call.argument<Boolean>("resumeFromFile") ?: false
+                              val stage = call.argument<String>("stage") ?: "Descargando"
                               val rawHeaders = call.argument<Map<String, Any>>("headers") ?: emptyMap()
                               val headers = HashMap<String, String>()
                               for ((k, v) in rawHeaders) {
@@ -790,8 +867,11 @@ jobs:
                               val flag = AtomicBoolean(false)
                               cancelFlags[dlId] = flag
                               dlExecutor.execute {
-                                  val out = runNativeDirectDownload(dlId, url, headers, destPath, contentLen, isGv, flag)
+                                  val out = runResumableDirectDownload(
+                                      dlId, url, headers, destPath, contentLen, isGv, resumeFile, stage, flag
+                                  )
                                   cancelFlags.remove(dlId)
+                                  activeCallsById.remove(dlId)
                                   mainHandler.post { result.success(out) }
                               }
                           }
@@ -809,12 +889,14 @@ jobs:
                               dlExecutor.execute {
                                   val out = runNativeHlsDownload(dlId, url, headers, destPath, flag)
                                   cancelFlags.remove(dlId)
+                                  activeCallsById.remove(dlId)
                                   mainHandler.post { result.success(out) }
                               }
                           }
                           "cancelDownload" -> {
                               val dlId = call.argument<String>("id") ?: ""
                               cancelFlags[dlId]?.set(true)
+                              cancelAllCalls(dlId)
                               result.success(true)
                           }
                           "shareFile" -> {
@@ -989,6 +1071,10 @@ jobs:
                       f.set(true)
                   }
                   cancelFlags.clear()
+                  for (id in activeCallsById.keys.toList()) {
+                      cancelAllCalls(id)
+                  }
+                  activeCallsById.clear()
                   volumeObserver?.let {
                       try {
                           contentResolver.unregisterContentObserver(it)
@@ -1008,6 +1094,23 @@ jobs:
           }
           EOF
             echo "MainActivity.kt actualizado en $MAIN_ACT"
+          fi
+
+          # Agregar OkHttp 4.12 (HTTP/2 nativo + cancelacion instantanea para descargas ultra estables)
+          if [ -f android/app/build.gradle.kts ]; then
+            cat << 'EOF' >> android/app/build.gradle.kts
+
+          dependencies {
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+          }
+          EOF
+          elif [ -f android/app/build.gradle ]; then
+            cat << 'EOF' >> android/app/build.gradle
+
+          dependencies {
+              implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+          }
+          EOF
           fi
 
           # Desactivar tareas de Android Lint que se traban en plugins como image_picker_android
