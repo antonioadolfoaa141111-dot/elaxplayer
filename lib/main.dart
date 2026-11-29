@@ -147,6 +147,27 @@ class SystemVolumeBridge {
       return false;
     }
   }
+
+  static Future<String?> saveAudioToMusic({
+    required String srcPath,
+    required String fileName,
+    required String mime,
+    required String title,
+    required String artist,
+  }) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final res = await _channel.invokeMethod<String>('saveAudioToMusic', {
+        'srcPath': srcPath,
+        'fileName': fileName,
+        'mime': mime,
+        'title': title,
+        'artist': artist,
+      });
+      if (res != null && res.isNotEmpty) return res;
+    } catch (_) {}
+    return null;
+  }
 }
 
 class _OnlineStreamCandidate {
@@ -3237,7 +3258,94 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     return null;
   }
 
-  Future<bool> _downloadUrlWithProgress(
+  Uint8List _extractAudioFromMpegTs(Uint8List tsBytes) {
+    final out = BytesBuilder(copy: false);
+    final audioPids = <int>{};
+    final activeAudioPids = <int>{};
+    int offset = 0;
+
+    // Alinear al primer byte de sincronizacion 0x47
+    while (offset < tsBytes.length && tsBytes[offset] != 0x47) {
+      offset++;
+    }
+
+    while (offset + 188 <= tsBytes.length) {
+      if (tsBytes[offset] != 0x47) {
+        offset++;
+        continue;
+      }
+      final b1 = tsBytes[offset + 1];
+      final b2 = tsBytes[offset + 2];
+      final b3 = tsBytes[offset + 3];
+      final pusi = (b1 & 0x40) != 0;
+      final pid = ((b1 & 0x1F) << 8) | b2;
+      final hasAdapt = (b3 & 0x20) != 0;
+      final hasPayload = (b3 & 0x10) != 0;
+
+      int pStart = offset + 4;
+      if (hasAdapt && pStart < offset + 188) {
+        final adaptLen = tsBytes[pStart];
+        pStart += 1 + adaptLen;
+      }
+
+      if (hasPayload && pStart < offset + 188) {
+        final pEnd = offset + 188;
+        if (pusi) {
+          // Verificar cabecera PES: 00 00 01 <stream_id>
+          if (pStart + 9 <= pEnd &&
+              tsBytes[pStart] == 0x00 &&
+              tsBytes[pStart + 1] == 0x00 &&
+              tsBytes[pStart + 2] == 0x01) {
+            final streamId = tsBytes[pStart + 3];
+            if (streamId >= 0xC0 && streamId <= 0xDF) {
+              audioPids.add(pid);
+              activeAudioPids.add(pid);
+              final pesHdrLen = tsBytes[pStart + 8];
+              final esStart = pStart + 9 + pesHdrLen;
+              if (esStart < pEnd) {
+                out.add(tsBytes.sublist(esStart, pEnd));
+              }
+            } else {
+              activeAudioPids.remove(pid);
+            }
+          }
+        } else if (activeAudioPids.contains(pid) || audioPids.contains(pid)) {
+          out.add(tsBytes.sublist(pStart, pEnd));
+        }
+      }
+      offset += 188;
+    }
+
+    return out.toBytes();
+  }
+
+  Future<Uint8List?> _httpFetchBytes(
+    HttpClient client,
+    Uri uri,
+    Map<String, String> headers, {
+    Duration timeout = const Duration(seconds: 12),
+  }) async {
+    try {
+      final req = await client.getUrl(uri).timeout(timeout);
+      headers.forEach((k, v) => req.headers.set(k, v));
+      final resp = await req.close().timeout(timeout);
+      if (resp.statusCode != 200 && resp.statusCode != 206) {
+        try {
+          await resp.drain<void>();
+        } catch (_) {}
+        return null;
+      }
+      final bb = BytesBuilder(copy: false);
+      await for (final chunk in resp.timeout(timeout)) {
+        bb.add(chunk);
+      }
+      return bb.toBytes();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> _downloadHlsAudioWithProgress(
     _OnlineStreamCandidate cand,
     File partFile,
     void Function(double progress) onProgress,
@@ -3245,31 +3353,194 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     HttpClient? client;
     IOSink? sink;
     try {
+      final httpClient = HttpClient();
+      client = httpClient;
+      httpClient.connectionTimeout = const Duration(seconds: 10);
+      var currentUri = Uri.parse(cand.url);
+      final masterBytes = await _httpFetchBytes(httpClient, currentUri, cand.headers);
+      if (masterBytes == null || masterBytes.length < 20) return null;
+      var playlistText = utf8.decode(masterBytes, allowMalformed: true);
+      if (!playlistText.contains('#EXTM3U')) return null;
+
+      // Si es Master Playlist, elegir la mejor pista de solo-audio (o la variante mas ligera)
+      if (playlistText.contains('#EXT-X-MEDIA') || playlistText.contains('#EXT-X-STREAM-INF')) {
+        String? chosenAudioUri;
+        String? fallbackStreamUri;
+        int lowestBw = 999999999;
+
+        final pLines = playlistText.split(RegExp(r'\r?\n'));
+        for (int i = 0; i < pLines.length; i++) {
+          final line = pLines[i].trim();
+          if (line.startsWith('#EXT-X-MEDIA:') && line.contains('TYPE=AUDIO')) {
+            final mUri = RegExp(r'URI="([^"]+)"').firstMatch(line);
+            if (mUri != null) {
+              final u = mUri.group(1)!;
+              if (chosenAudioUri == null || line.contains('DEFAULT=YES')) {
+                chosenAudioUri = u;
+              }
+            }
+          } else if (line.startsWith('#EXT-X-STREAM-INF:')) {
+            final bwMatch = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line);
+            final bw = int.tryParse(bwMatch?.group(1) ?? '') ?? 500000;
+            // Siguiente linea no vacia que no empiece con #
+            for (int j = i + 1; j < pLines.length; j++) {
+              final nextLine = pLines[j].trim();
+              if (nextLine.isEmpty || nextLine.startsWith('#')) continue;
+              if (bw < lowestBw) {
+                lowestBw = bw;
+                fallbackStreamUri = nextLine;
+              }
+              break;
+            }
+          }
+        }
+
+        final targetRel = chosenAudioUri ?? fallbackStreamUri;
+        if (targetRel == null || targetRel.isEmpty) return null;
+        currentUri = currentUri.resolve(targetRel);
+        final mediaBytes = await _httpFetchBytes(httpClient, currentUri, cand.headers);
+        if (mediaBytes == null || mediaBytes.length < 20) return null;
+        playlistText = utf8.decode(mediaBytes, allowMalformed: true);
+      }
+
+      // Parsear Media Playlist (#EXT-X-MAP opcional + lista de segmentos)
+      Uri? initMapUri;
+      final segmentUris = <Uri>[];
+      for (final rawLine in playlistText.split(RegExp(r'\r?\n'))) {
+        final line = rawLine.trim();
+        if (line.isEmpty) continue;
+        if (line.startsWith('#EXT-X-MAP:')) {
+          final mUri = RegExp(r'URI="([^"]+)"').firstMatch(line);
+          if (mUri != null && mUri.group(1)!.isNotEmpty) {
+            initMapUri = currentUri.resolve(mUri.group(1)!);
+          }
+        } else if (!line.startsWith('#')) {
+          segmentUris.add(currentUri.resolve(line));
+        }
+      }
+
+      if (segmentUris.isEmpty) return null;
+
+      final outSink = partFile.openWrite();
+      sink = outSink;
+      int totalWritten = 0;
+      String detectedExt = 'm4a';
+
+      // Si hay segmento de inicializacion fMP4 (#EXT-X-MAP), descargarlo primero
+      if (initMapUri != null) {
+        final initData = await _httpFetchBytes(httpClient, initMapUri, cand.headers);
+        if (initData == null || initData.isEmpty) {
+          await outSink.close();
+          sink = null;
+          return null;
+        }
+        outSink.add(initData);
+        totalWritten += initData.length;
+        detectedExt = 'm4a';
+      }
+
+      // Descargar segmentos en lotes de 4 en paralelo para velocidad maxima
+      const int batchSize = 4;
+      bool checkedFormat = initMapUri != null;
+      bool isMpegTs = false;
+
+      for (int start = 0; start < segmentUris.length; start += batchSize) {
+        final end = min(start + batchSize, segmentUris.length);
+        final batch = segmentUris.sublist(start, end);
+
+        final results = await Future.wait(batch.map((segUri) async {
+          for (int attempt = 0; attempt < 3; attempt++) {
+            final data = await _httpFetchBytes(httpClient, segUri, cand.headers);
+            if (data != null && data.isNotEmpty) return data;
+          }
+          return null;
+        }));
+
+        for (final segBytes in results) {
+          if (segBytes == null || segBytes.isEmpty) {
+            await outSink.close();
+            sink = null;
+            return null;
+          }
+          if (!checkedFormat) {
+            checkedFormat = true;
+            if (segBytes.length >= 188 && segBytes[0] == 0x47) {
+              isMpegTs = true;
+              detectedExt = 'aac';
+            } else if (segBytes.length >= 2 &&
+                segBytes[0] == 0xFF &&
+                (segBytes[1] & 0xF0) == 0xF0) {
+              detectedExt = 'aac';
+            } else {
+              detectedExt = 'm4a';
+            }
+          }
+
+          if (isMpegTs) {
+            final aacData = _extractAudioFromMpegTs(segBytes);
+            if (aacData.isNotEmpty) {
+              outSink.add(aacData);
+              totalWritten += aacData.length;
+            }
+          } else {
+            outSink.add(segBytes);
+            totalWritten += segBytes.length;
+          }
+        }
+
+        onProgress((end / segmentUris.length).clamp(0.05, 0.96));
+      }
+
+      await outSink.flush();
+      await outSink.close();
+      sink = null;
+      if (totalWritten < 4096) return null;
+      return detectedExt;
+    } catch (_) {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      return null;
+    } finally {
+      client?.close(force: true);
+    }
+  }
+
+  Future<bool> _downloadDirectSingleGet(
+    _OnlineStreamCandidate cand,
+    File partFile,
+    void Function(double progress) onProgress, {
+    int? estimatedBytes,
+  }) async {
+    HttpClient? client;
+    IOSink? sink;
+    try {
       client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 10);
+      client.connectionTimeout = const Duration(seconds: 12);
       final uri = Uri.parse(cand.url);
-      const int chunkSize = 512 * 1024; // 512 KB evita el limite de velocidad de googlevideo.com
+      final clenParam = int.tryParse(uri.queryParameters['clen'] ?? '');
 
-      // Primera peticion por rango para obtener tamanio total y arrancar a maxima velocidad
-      final firstReq = await client.getUrl(uri).timeout(const Duration(seconds: 10));
-      cand.headers.forEach((k, v) => firstReq.headers.set(k, v));
-      firstReq.headers.set(HttpHeaders.rangeHeader, 'bytes=0-${chunkSize - 1}');
-      final firstResp = await firstReq.close().timeout(const Duration(seconds: 12));
-
-      if (firstResp.statusCode != 200 && firstResp.statusCode != 206) {
+      final req = await client.getUrl(uri).timeout(const Duration(seconds: 12));
+      cand.headers.forEach((k, v) => req.headers.set(k, v));
+      final resp = await req.close().timeout(const Duration(seconds: 14));
+      if (resp.statusCode != 200 && resp.statusCode != 206) {
         try {
-          await firstResp.drain<void>();
+          await resp.drain<void>();
         } catch (_) {}
         return false;
       }
 
-      final ct = (firstResp.headers.contentType?.mimeType ?? '').toLowerCase();
+      final ct = (resp.headers.contentType?.mimeType ?? '').toLowerCase();
       if (ct.contains('html') || ct.contains('json') || ct.contains('xml') || ct.contains('javascript')) {
         try {
-          await firstResp.drain<void>();
+          await resp.drain<void>();
         } catch (_) {}
         return false;
       }
+
+      final knownTotal = resp.contentLength > 0
+          ? resp.contentLength
+          : (clenParam != null && clenParam > 0 ? clenParam : estimatedBytes);
 
       final outSink = partFile.openWrite();
       sink = outSink;
@@ -3277,79 +3548,25 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       int lastEmitMs = 0;
       bool checkedHead = false;
 
-      Future<bool> writeRespStream(HttpClientResponse resp, int? knownTotal) async {
-        await for (final chunk in resp.timeout(const Duration(seconds: 18))) {
-          if (!checkedHead && chunk.isNotEmpty) {
-            checkedHead = true;
-            if (chunk[0] == 0x3C || chunk[0] == 0x7B) {
-              return false; // HTML o JSON disfrazado
-            }
-          }
-          outSink.add(chunk);
-          received += chunk.length;
-          final now = DateTime.now().millisecondsSinceEpoch;
-          if (knownTotal != null && knownTotal > 0 && now - lastEmitMs > 180) {
-            lastEmitMs = now;
-            onProgress((received / knownTotal).clamp(0.02, 0.98));
+      await for (final chunk in resp.timeout(const Duration(seconds: 22))) {
+        if (!checkedHead && chunk.isNotEmpty) {
+          checkedHead = true;
+          if (chunk[0] == 0x3C || chunk[0] == 0x7B) {
+            await outSink.close();
+            sink = null;
+            return false;
           }
         }
-        return true;
-      }
-
-      if (firstResp.statusCode == 200) {
-        // El servidor envio el archivo completo de una vez
-        final total = firstResp.contentLength > 0 ? firstResp.contentLength : null;
-        final valid = await writeRespStream(firstResp, total);
-        if (!valid) {
-          await outSink.close();
-          sink = null;
-          return false;
-        }
-      } else {
-        // 206 Partial Content: leer rango total de Content-Range (ej: bytes 0-524287/4123456)
-        int? totalSize;
-        final cr = firstResp.headers.value(HttpHeaders.contentRangeHeader) ?? '';
-        final m = RegExp(r'/(\d+)$').firstMatch(cr);
-        if (m != null) {
-          totalSize = int.tryParse(m.group(1) ?? '');
-        }
-        final validFirst = await writeRespStream(firstResp, totalSize);
-        if (!validFirst) {
-          await outSink.close();
-          sink = null;
-          return false;
-        }
-
-        // Descargar el resto de bloques de 512 KB reutilizando la conexion TLS
-        if (totalSize != null && received < totalSize) {
-          int retries = 0;
-          while (received < totalSize) {
-            final endByte = min(received + chunkSize - 1, totalSize - 1);
-            try {
-              final req = await client.getUrl(uri).timeout(const Duration(seconds: 10));
-              cand.headers.forEach((k, v) => req.headers.set(k, v));
-              req.headers.set(HttpHeaders.rangeHeader, 'bytes=$received-$endByte');
-              final resp = await req.close().timeout(const Duration(seconds: 12));
-              if (resp.statusCode != 206 && resp.statusCode != 200) {
-                try {
-                  await resp.drain<void>();
-                } catch (_) {}
-                throw Exception('HTTP ${resp.statusCode}');
-              }
-              final before = received;
-              final okChunk = await writeRespStream(resp, totalSize);
-              if (!okChunk || received == before) {
-                throw Exception('Bloque vacío');
-              }
-              retries = 0;
-            } catch (_) {
-              retries++;
-              if (retries > 2) {
-                await outSink.close();
-                sink = null;
-                return false;
-              }
-            }
+        outSink.add(chunk);
+        received += chunk.length;
+        final now = DateTime.now().millisecondsSinceEpoch;
+        if (now - lastEmitMs > 180) {
+          lastEmitMs = now;
+          if (knownTotal != null && knownTotal > 0) {
+            onProgress((received / knownTotal).clamp(0.03, 0.96));
+          } else {
+            // Progreso suave estimado si el servidor no informa tamaño
+            onProgress((received / (4 * 1024 * 1024)).clamp(0.04, 0.90));
           }
         }
       }
@@ -3368,6 +3585,122 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     }
   }
 
+  Future<bool> _downloadUrlWithProgress(
+    _OnlineStreamCandidate cand,
+    File partFile,
+    void Function(double progress) onProgress, {
+    int? estimatedBytes,
+  }) async {
+    final uri = Uri.parse(cand.url);
+    final clen = int.tryParse(uri.queryParameters['clen'] ?? '');
+    final isGoogleVideo = uri.host.contains('googlevideo.com');
+
+    // Para URLs directas de googlevideo.com con clen conocido, usar &range= en bloques de 1 MB
+    // (evita por completo el limite de velocidad de YouTube y los errores de cabecera Range)
+    if (isGoogleVideo && clen != null && clen > 4096) {
+      HttpClient? client;
+      IOSink? sink;
+      try {
+        client = HttpClient();
+        client.connectionTimeout = const Duration(seconds: 10);
+        const int chunkSize = 1024 * 1024; // 1 MB por bloque
+        final outSink = partFile.openWrite();
+        sink = outSink;
+        int received = 0;
+        int lastEmitMs = 0;
+        bool checkedHead = false;
+        int retries = 0;
+
+        while (received < clen) {
+          final endByte = min(received + chunkSize - 1, clen - 1);
+          final qp = Map<String, String>.from(uri.queryParameters);
+          qp['range'] = '$received-$endByte';
+          final chunkUri = uri.replace(queryParameters: qp);
+
+          try {
+            final req = await client.getUrl(chunkUri).timeout(const Duration(seconds: 10));
+            cand.headers.forEach((k, v) => req.headers.set(k, v));
+            final resp = await req.close().timeout(const Duration(seconds: 12));
+            if (resp.statusCode != 200 && resp.statusCode != 206) {
+              try {
+                await resp.drain<void>();
+              } catch (_) {}
+              throw Exception('HTTP ${resp.statusCode}');
+            }
+            final ct = (resp.headers.contentType?.mimeType ?? '').toLowerCase();
+            if (ct.contains('html') || ct.contains('json') || ct.contains('xml')) {
+              try {
+                await resp.drain<void>();
+              } catch (_) {}
+              throw Exception('Bad content-type');
+            }
+
+            final before = received;
+            await for (final chunk in resp.timeout(const Duration(seconds: 18))) {
+              if (!checkedHead && chunk.isNotEmpty) {
+                checkedHead = true;
+                if (chunk[0] == 0x3C || chunk[0] == 0x7B) {
+                  throw Exception('HTML/JSON payload');
+                }
+              }
+              outSink.add(chunk);
+              received += chunk.length;
+              final now = DateTime.now().millisecondsSinceEpoch;
+              if (now - lastEmitMs > 160) {
+                lastEmitMs = now;
+                onProgress((received / clen).clamp(0.03, 0.96));
+              }
+            }
+            if (received == before) {
+              throw Exception('Empty chunk');
+            }
+            retries = 0;
+          } catch (_) {
+            retries++;
+            if (retries > 2) {
+              await outSink.close();
+              sink = null;
+              // Si fallo el modo por bloques, limpiar e intentar GET directo completo abajo
+              try {
+                if (await partFile.exists()) await partFile.delete();
+              } catch (_) {}
+              break;
+            }
+          }
+        }
+
+        if (sink != null && received >= (clen * 0.95).round()) {
+          await outSink.flush();
+          await outSink.close();
+          sink = null;
+          onProgress(0.97);
+          return true;
+        }
+        try {
+          await sink?.close();
+        } catch (_) {}
+        sink = null;
+      } catch (_) {
+        try {
+          await sink?.close();
+        } catch (_) {}
+      } finally {
+        client?.close(force: true);
+      }
+      try {
+        if (await partFile.exists()) await partFile.delete();
+      } catch (_) {}
+    }
+
+    // Respaldo / metodo estandar: GET directo completo
+    return _downloadDirectSingleGet(
+      cand,
+      partFile,
+      onProgress,
+      estimatedBytes: estimatedBytes,
+    );
+  }
+
   Future<void> _downloadOnlineTrack(MediaTrack track) async {
     if (!track.isOnline) return;
     final vid = track.onlineVideoId;
@@ -3382,12 +3715,14 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       return;
     }
 
-    _setDownloadProgress(track.path, -1.0);
+    _setDownloadProgress(track.path, 0.01);
     _showSnack('Descargando "${track.title}"...');
 
-    File? partFile;
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final workBase = '${_cacheDir.isNotEmpty ? _cacheDir : _docsDir}/dl_work_${vid}_$ts';
+    File? workFile;
+
     try {
-      final dir = await _resolveDownloadDirectory();
       final artistClean = track.artist.trim();
       final titleClean = track.title.trim();
       final baseName = (artistClean.isNotEmpty &&
@@ -3395,58 +3730,88 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           ? _sanitizeFileName('$artistClean - $titleClean')
           : _sanitizeFileName(titleClean);
 
+      final estBytes = (track.durationMs != null && track.durationMs! > 5000)
+          ? ((track.durationMs! ~/ 1000) * 16500)
+          : null;
+
       String ext = 'm4a';
       String? copiedFromCache = _findCachedOnlineAudioFile(vid);
-      String finalPath = '${dir.path}/$baseName.$ext';
+      bool ok = false;
 
       if (copiedFromCache != null) {
         final cExt = fileExtension(copiedFromCache).replaceFirst('.', '');
         if (cExt.isNotEmpty) ext = cExt;
-        finalPath = '${dir.path}/$baseName.$ext';
-        await File(copiedFromCache).copy(finalPath);
-        _setDownloadProgress(track.path, 0.92);
-      } else {
-        // Limpiar cache expirado si tuviera enlaces viejos para esta descarga
+        workFile = File('$workBase.$ext');
+        await File(copiedFromCache).copy(workFile.path);
+        ok = await workFile.exists() && await workFile.length() > 4096;
+        if (ok) _setDownloadProgress(track.path, 0.90);
+      }
+
+      if (!ok) {
         final explodeInfos = <yt.StreamInfo>[];
         var candidates = await _resolveOnlineCandidates(
           track,
           explodeFallbackOut: explodeInfos,
-        ).timeout(const Duration(seconds: 30), onTimeout: () => <_OnlineStreamCandidate>[]);
+        ).timeout(const Duration(seconds: 28), onTimeout: () => <_OnlineStreamCandidate>[]);
 
-        bool ok = false;
-
-        Future<bool> tryHttpCandidates(List<_OnlineStreamCandidate> list) async {
+        Future<bool> tryAllCandidates(List<_OnlineStreamCandidate> list) async {
+          // 1) Intentar candidatos directos no-HLS (m4a / piped / muxed / webm)
           for (final cand in list.where((c) => !c.isHls)) {
             ext = cand.sourceLabel.contains('webm') ? 'webm' : 'm4a';
-            finalPath = '${dir.path}/$baseName.$ext';
-            partFile = File('$finalPath.part');
-            final got = await _downloadUrlWithProgress(cand, partFile!, (p) {
-              if (mounted) {
-                _setDownloadProgress(track.path, p);
-              }
-            });
-            if (got) return true;
+            final pf = File('$workBase.$ext');
+            workFile = pf;
+            final got = await _downloadUrlWithProgress(
+              cand,
+              pf,
+              (p) {
+                if (mounted) _setDownloadProgress(track.path, p);
+              },
+              estimatedBytes: estBytes,
+            );
+            if (got && await pf.exists() && await pf.length() > 4096) {
+              return true;
+            }
             try {
-              if (await partFile!.exists()) await partFile!.delete();
+              if (await pf.exists()) await pf.delete();
             } catch (_) {}
           }
+
+          // 2) Intentar candidatos HLS (.m3u8 de iOS) con descargador paralelo
+          for (final cand in list.where((c) => c.isHls)) {
+            final pf = File('$workBase.hls_tmp');
+            workFile = pf;
+            final hlsExt = await _downloadHlsAudioWithProgress(
+              cand,
+              pf,
+              (p) {
+                if (mounted) _setDownloadProgress(track.path, p);
+              },
+            );
+            if (hlsExt != null && await pf.exists() && await pf.length() > 4096) {
+              ext = hlsExt;
+              return true;
+            }
+            try {
+              if (await pf.exists()) await pf.delete();
+            } catch (_) {}
+          }
+
           return false;
         }
 
-        // 1) Intentar descarga rapida por bloques Range con candidatos no-HLS
-        ok = await tryHttpCandidates(candidates);
+        ok = await tryAllCandidates(candidates);
 
-        // Si fallo y habia cache previa, forzar resolucion fresca una vez
+        // Si fallo y venia de cache previa, forzar resolucion fresca una sola vez
         if (!ok && _streamCandidatesCache.containsKey(vid)) {
           _streamCandidatesCache.remove(vid);
           candidates = await _resolveOnlineCandidates(
             track,
             explodeFallbackOut: explodeInfos,
-          ).timeout(const Duration(seconds: 25), onTimeout: () => <_OnlineStreamCandidate>[]);
-          ok = await tryHttpCandidates(candidates);
+          ).timeout(const Duration(seconds: 24), onTimeout: () => <_OnlineStreamCandidate>[]);
+          ok = await tryAllCandidates(candidates);
         }
 
-        // 2) Respaldo completo con youtube_explode_dart (probando hasta 3 formatos: MP4, audio, muxed)
+        // 3) Respaldo final con youtube_explode_dart (probando hasta 3 streams)
         if (!ok) {
           if (explodeInfos.isEmpty) {
             final freshInfos = await _fetchExplodeAudioInfos(vid);
@@ -3456,26 +3821,27 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           for (final chosenInfo in explodeInfos.take(3)) {
             final container = chosenInfo.container.name.toLowerCase();
             ext = container == 'mp4' ? 'm4a' : (container == 'webm' ? 'webm' : 'mp4');
-            finalPath = '${dir.path}/$baseName.$ext';
-            partFile = File('$finalPath.part');
+            final pf = File('$workBase.$ext');
+            workFile = pf;
             IOSink? sink;
             try {
-              sink = partFile!.openWrite();
+              final outSink = pf.openWrite();
+              sink = outSink;
               final total = chosenInfo.size.totalBytes;
               int received = 0;
               int lastEmitMs = 0;
               final stream = _ytClient.videos.streamsClient.get(chosenInfo);
-              await for (final chunk in stream.timeout(const Duration(seconds: 18))) {
-                sink.add(chunk);
+              await for (final chunk in stream.timeout(const Duration(seconds: 20))) {
+                outSink.add(chunk);
                 received += chunk.length;
                 final now = DateTime.now().millisecondsSinceEpoch;
-                if (total > 0 && now - lastEmitMs > 180 && mounted) {
+                if (total > 0 && now - lastEmitMs > 160 && mounted) {
                   lastEmitMs = now;
-                  _setDownloadProgress(track.path, (received / total).clamp(0.02, 0.98));
+                  _setDownloadProgress(track.path, (received / total).clamp(0.03, 0.96));
                 }
               }
-              await sink.flush();
-              await sink.close();
+              await outSink.flush();
+              await outSink.close();
               sink = null;
               if (received > 4096) {
                 ok = true;
@@ -3487,30 +3853,27 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
               } catch (_) {}
             }
             try {
-              if (await partFile!.exists()) await partFile!.delete();
+              if (await pf.exists()) await pf.delete();
             } catch (_) {}
           }
         }
-
-        if (!ok || partFile == null || !await partFile!.exists()) {
-          throw Exception(_lastOnlineDetail ?? 'Sin fuente de descarga');
-        }
-
-        final destFile = File(finalPath);
-        if (await destFile.exists()) {
-          await destFile.delete();
-        }
-        await partFile!.rename(finalPath);
-        partFile = null;
       }
 
-      // Guardar portada permanente e incrustar portada + artista + titulo en segundo plano (Isolate)
+      final readyWorkFile = workFile;
+      if (!ok || readyWorkFile == null || !await readyWorkFile.exists() || await readyWorkFile.length() <= 4096) {
+        throw Exception(_lastOnlineDetail ?? 'Sin fuente disponible');
+      }
+
+      _setDownloadProgress(track.path, 0.97);
+
+      // Descargar portada permanente e incrustar portada + artista + titulo dentro del archivo .m4a
       final savedCover = await _savePermanentCoverForOnline(track, vid);
+      final srcPathForTag = readyWorkFile.path;
       if (ext.toLowerCase() == 'm4a' || ext.toLowerCase() == 'mp4') {
         try {
           await Isolate.run(
             () => Mp4TagEmbedder.embedTags(
-              filePath: finalPath,
+              filePath: srcPathForTag,
               title: titleClean,
               artist: artistClean,
               coverPath: savedCover,
@@ -3518,11 +3881,48 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           );
         } catch (_) {}
       }
+
+      // Publicar en Music/relaxPlayer real del telefono usando MediaStore nativo (Android 10-15) o escritura directa
+      final fileName = '$baseName.$ext';
+      final mime = ext.toLowerCase() == 'aac'
+          ? 'audio/aac'
+          : (ext.toLowerCase() == 'webm' ? 'audio/webm' : 'audio/mp4');
+
+      final nativePath = await SystemVolumeBridge.saveAudioToMusic(
+        srcPath: srcPathForTag,
+        fileName: fileName,
+        mime: mime,
+        title: titleClean,
+        artist: artistClean.isNotEmpty ? artistClean : 'relaxPlayer',
+      );
+
+      // Si el puente nativo no devolvio una ruta legible, guardar en directorio local escribible
+      final String savedFinalPath;
+      if (nativePath != null && nativePath.isNotEmpty && File(nativePath).existsSync()) {
+        savedFinalPath = nativePath;
+      } else {
+        final dir = await _resolveDownloadDirectory();
+        final fallbackPath = '${dir.path}/$fileName';
+        final destFile = File(fallbackPath);
+        if (await destFile.exists()) {
+          await destFile.delete();
+        }
+        await File(srcPathForTag).copy(fallbackPath);
+        savedFinalPath = fallbackPath;
+      }
+
+      // Limpiar archivo temporal de trabajo
+      try {
+        final wf = File(srcPathForTag);
+        if (await wf.exists()) await wf.delete();
+      } catch (_) {}
+      workFile = null;
+
       final nowMs = DateTime.now().millisecondsSinceEpoch;
-      final folderName = parentFolderName(finalPath);
+      final folderName = parentFolderName(savedFinalPath);
 
       final localTrack = MediaTrack(
-        path: finalPath,
+        path: savedFinalPath,
         title: titleClean,
         artist: artistClean.isNotEmpty ? artistClean : folderName,
         folder: folderName,
@@ -3538,16 +3938,16 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       _setDownloadProgress(track.path, null);
       if (mounted) {
         setState(() {
-          _downloadedOnlineIds[vid] = finalPath;
-          _trackOverrides[finalPath] = {
+          _downloadedOnlineIds[vid] = savedFinalPath;
+          _trackOverrides[savedFinalPath] = {
             'title': localTrack.title,
             'artist': localTrack.artist,
             'coverPath': savedCover ?? '',
           };
           if (_customLyrics.containsKey(track.path)) {
-            _customLyrics[finalPath] = _customLyrics[track.path]!;
+            _customLyrics[savedFinalPath] = _customLyrics[track.path]!;
           }
-          _allTracks.removeWhere((t) => t.path == finalPath);
+          _allTracks.removeWhere((t) => t.path == savedFinalPath);
           _allTracks.insert(0, localTrack);
         });
       }
@@ -3557,14 +3957,15 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       _showSnack('Descargada en $folderName: ${localTrack.title}');
     } catch (e) {
       try {
-        if (partFile != null && await partFile!.exists()) {
-          await partFile!.delete();
+        final wf = workFile;
+        if (wf != null && await wf.exists()) {
+          await wf.delete();
         }
       } catch (_) {}
       _setDownloadProgress(track.path, null);
       if (mounted) {
         final msg = e.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
-        final brief = msg.length > 48 ? msg.substring(0, 48) : msg;
+        final brief = msg.length > 52 ? msg.substring(0, 52) : msg;
         _showSnack('No se pudo descargar ($brief)');
       }
     }
@@ -6454,19 +6855,35 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                                           final dlProg = progMap[t.path];
                                           final isDone = _isOnlineTrackDownloaded(t);
                                           if (dlProg != null) {
-                                            return SizedBox(
-                                              width: 36,
-                                              height: 36,
-                                              child: Center(
-                                                child: SizedBox(
-                                                  width: 20,
-                                                  height: 20,
-                                                  child: CircularProgressIndicator(
-                                                    value: dlProg >= 0 ? dlProg : null,
-                                                    strokeWidth: 2.3,
-                                                    color: _accent,
+                                            final pct = dlProg > 0.01 ? '${(dlProg * 100).round()}%' : '...';
+                                            return Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+                                              decoration: BoxDecoration(
+                                                color: withA(_accent, 0.16),
+                                                borderRadius: BorderRadius.circular(12),
+                                              ),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  SizedBox(
+                                                    width: 13,
+                                                    height: 13,
+                                                    child: CircularProgressIndicator(
+                                                      value: dlProg > 0.01 ? dlProg : null,
+                                                      strokeWidth: 2.0,
+                                                      color: _accent,
+                                                    ),
                                                   ),
-                                                ),
+                                                  const SizedBox(width: 4),
+                                                  Text(
+                                                    pct,
+                                                    style: TextStyle(
+                                                      fontSize: 10,
+                                                      fontWeight: FontWeight.w700,
+                                                      color: _accent,
+                                                    ),
+                                                  ),
+                                                ],
                                               ),
                                             );
                                           }
@@ -8290,7 +8707,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
           child: Column(
             children: [
-              // Cabecera: v  |  contexto  |  ...
+              // Cabecera: v  |  contexto (o % descarga en vivo)  |  ...
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
@@ -8301,16 +8718,49 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                     onPressed: _closePlayerSheet,
                   ),
                   Expanded(
-                    child: Text(
-                      _playerContextHeader(track),
-                      textAlign: TextAlign.center,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: withA(_text, 0.90),
-                      ),
+                    child: ValueListenableBuilder<Map<String, double>>(
+                      valueListenable: _downloadingProgressNotifier,
+                      builder: (_, progMap, __) {
+                        final dl = progMap[track.path];
+                        if (dl != null) {
+                          final pct = dl > 0.01 ? '${(dl * 100).round()}%' : '...';
+                          return Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SizedBox(
+                                width: 13,
+                                height: 13,
+                                child: CircularProgressIndicator(
+                                  value: dl > 0.01 ? dl : null,
+                                  strokeWidth: 2.0,
+                                  color: acc,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                'Descargando $pct',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: acc,
+                                ),
+                              ),
+                            ],
+                          );
+                        }
+                        return Text(
+                          _playerContextHeader(track),
+                          textAlign: TextAlign.center,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: withA(_text, 0.90),
+                          ),
+                        );
+                      },
                     ),
                   ),
                   IconButton(
