@@ -424,7 +424,7 @@ class RelaxAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
                   cand.url,
                   headers: cand.headers.isEmpty ? null : cand.headers,
                 )
-                .timeout(const Duration(seconds: 9));
+                .timeout(const Duration(seconds: 7));
           } catch (e) {
             lastErr = e;
             try {
@@ -2368,15 +2368,49 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       final req = await client.getUrl(Uri.parse(cand.url)).timeout(const Duration(seconds: 4));
       cand.headers.forEach((k, v) => req.headers.set(k, v));
       if (!cand.isHls) {
-        req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-1023');
+        req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-2047');
       }
       final resp = await req.close().timeout(const Duration(seconds: 4));
-      final ok = resp.statusCode == 200 || resp.statusCode == 206;
+      if (resp.statusCode != 200 && resp.statusCode != 206) {
+        try {
+          await resp.drain<void>();
+        } catch (_) {}
+        return false;
+      }
+
+      final ct = (resp.headers.contentType?.mimeType ?? '').toLowerCase();
+      if (ct.contains('html') || ct.contains('json') || ct.contains('xml') || ct.contains('javascript')) {
+        try {
+          await resp.drain<void>();
+        } catch (_) {}
+        return false;
+      }
+
+      final firstBytes = <int>[];
       try {
-        final sub = resp.listen((_) {});
-        await sub.cancel();
+        await for (final chunk in resp.timeout(const Duration(seconds: 3))) {
+          firstBytes.addAll(chunk);
+          if (firstBytes.length >= 128) break;
+        }
       } catch (_) {}
-      return ok;
+
+      if (firstBytes.length < 32) return false;
+      // Rechazar respuestas HTML o JSON disfrazadas con 200 OK
+      if (firstBytes[0] == 0x3C || firstBytes[0] == 0x7B) {
+        return false;
+      }
+      if (cand.isHls) {
+        final head = latin1.decode(firstBytes, allowInvalid: true);
+        if (!head.contains('#EXTM3U')) return false;
+      } else {
+        if (ct.isNotEmpty &&
+            !ct.startsWith('audio/') &&
+            !ct.startsWith('video/') &&
+            ct != 'application/octet-stream') {
+          return false;
+        }
+      }
+      return true;
     } catch (_) {
       return false;
     } finally {
@@ -2689,6 +2723,121 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     }
   }
 
+  Future<String?> _downloadCandidateToCache(String videoId, _OnlineStreamCandidate cand) async {
+    if (_cacheDir.isEmpty || videoId.isEmpty || cand.isHls) return null;
+    final ext = cand.sourceLabel.contains('webm') ? 'webm' : 'm4a';
+    final finalPath = '$_cacheDir/yt_audio_$videoId.$ext';
+    final existing = File(finalPath);
+    if (await existing.exists() && await existing.length() > 4096) {
+      return finalPath;
+    }
+
+    final partFile = File('$finalPath.part');
+    IOSink? sink;
+    HttpClient? client;
+    try {
+      client = HttpClient();
+      client.connectionTimeout = const Duration(seconds: 7);
+      sink = partFile.openWrite();
+      int totalBytes = 0;
+      final sw = Stopwatch()..start();
+
+      // Descarga directa con respaldo por rangos si hace falta
+      final req = await client.getUrl(Uri.parse(cand.url)).timeout(const Duration(seconds: 7));
+      cand.headers.forEach((k, v) => req.headers.set(k, v));
+      final resp = await req.close().timeout(const Duration(seconds: 8));
+      if (resp.statusCode != 200 && resp.statusCode != 206) {
+        throw Exception('HTTP ${resp.statusCode}');
+      }
+      final ct = (resp.headers.contentType?.mimeType ?? '').toLowerCase();
+      if (ct.contains('html') || ct.contains('json') || ct.contains('xml')) {
+        throw Exception('Contenido no es audio ($ct)');
+      }
+      await for (final chunk in resp.timeout(const Duration(seconds: 10))) {
+        sink.add(chunk);
+        totalBytes += chunk.length;
+        if (sw.elapsed.inSeconds > 22 || totalBytes > 18 * 1024 * 1024) {
+          throw Exception('Tiempo límite de caché excedido');
+        }
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      if (totalBytes < 4096) {
+        if (await partFile.exists()) await partFile.delete();
+        return null;
+      }
+      if (await existing.exists()) await existing.delete();
+      await partFile.rename(finalPath);
+      unawaited(_pruneOnlineAudioCache());
+      return finalPath;
+    } catch (_) {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      try {
+        if (await partFile.exists()) await partFile.delete();
+      } catch (_) {}
+      return null;
+    } finally {
+      client?.close(force: true);
+    }
+  }
+
+  Future<List<yt.StreamInfo>> _fetchExplodeAudioInfos(String vid, {List<String>? diag}) async {
+    for (int attempt = 0; attempt < 2; attempt++) {
+      try {
+        final manifest = await _ytClient.videos.streamsClient
+            .getManifest(vid)
+            .timeout(const Duration(seconds: 22));
+        final audioStreams = manifest.audioOnly.toList()
+          ..sort((a, b) => a.bitrate.compareTo(b.bitrate));
+
+        final mp4s = audioStreams
+            .where((s) => s.container.name.toLowerCase() == 'mp4')
+            .toList();
+        final chosenInfos = <yt.StreamInfo>[];
+        if (mp4s.isNotEmpty) {
+          chosenInfos.add(mp4s[mp4s.length ~/ 2]);
+          if (mp4s.length > 1) chosenInfos.add(mp4s.first);
+        }
+        if (audioStreams.isNotEmpty) {
+          final alt = audioStreams.firstWhere(
+            (s) => !chosenInfos.contains(s),
+            orElse: () => audioStreams.first,
+          );
+          if (!chosenInfos.contains(alt)) chosenInfos.add(alt);
+        }
+        if (manifest.muxed.isNotEmpty) {
+          final muxed = manifest.muxed.toList()
+            ..sort((a, b) => a.bitrate.compareTo(b.bitrate));
+          chosenInfos.add(muxed.first);
+        }
+        return chosenInfos;
+      } catch (e) {
+        if (attempt == 0) {
+          try {
+            _ytClient.close();
+          } catch (_) {}
+          _ytClient = yt.YoutubeExplode();
+        } else {
+          final msg = e.toString().replaceAll(RegExp(r'\s+'), ' ');
+          diag?.add('exp:${msg.length > 26 ? msg.substring(0, 26) : msg}');
+        }
+      }
+    }
+    return [];
+  }
+
+  int _candidatePriority(_OnlineStreamCandidate c) {
+    if (!c.isHls && c.sourceLabel.contains('m4a')) return 0;
+    if (!c.isHls && (c.sourceLabel == 'piped' || c.sourceLabel == 'invidious')) return 1;
+    if (!c.isHls && c.sourceLabel.contains('muxed')) return 2;
+    if (!c.isHls && c.sourceLabel.contains('webm')) return 3;
+    if (!c.isHls) return 4;
+    return 5; // HLS siempre al final como ultimo recurso directo
+  }
+
   Future<List<_OnlineStreamCandidate>> _resolveOnlineCandidates(
     MediaTrack track, {
     List<yt.StreamInfo>? explodeFallbackOut,
@@ -2756,20 +2905,27 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       _fetchFromPublicMirrors(vid, diag),
     ]);
 
+    // Tomar candidatos equilibrados de CADA fuente en round-robin (para que una fuente rota no tape a las demas)
     final allFast = <_OnlineStreamCandidate>[];
-    for (final list in parallelResults) {
-      allFast.addAll(list);
+    for (int round = 0; round < 3; round++) {
+      for (final list in parallelResults) {
+        if (round < list.length) {
+          allFast.add(list[round]);
+        }
+      }
     }
+    allFast.sort((a, b) => _candidatePriority(a).compareTo(_candidatePriority(b)));
 
-    // Sondear rapido los candidatos en paralelo para elegir el primero que responda 200/206
+    // Sondear rapido hasta 8 candidatos en paralelo verificando Content-Type y bytes reales
     if (allFast.isNotEmpty) {
-      final probeTargets = allFast.take(6).toList();
+      final probeTargets = allFast.take(8).toList();
       final probeResults = await Future.wait(probeTargets.map(_probeStreamCandidate));
       final verified = <_OnlineStreamCandidate>[];
       for (int i = 0; i < probeTargets.length; i++) {
         if (probeResults[i]) verified.add(probeTargets[i]);
       }
       if (verified.isNotEmpty) {
+        verified.sort((a, b) => _candidatePriority(a).compareTo(_candidatePriority(b)));
         _streamCandidatesCache[vid] = verified;
         _streamUrlExpMs[vid] = now + (45 * 60 * 1000);
         return verified;
@@ -2777,62 +2933,28 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       diag.add('probeFail:${probeTargets.length}');
     }
 
-    // Capa 3: youtube_explode_dart con 22s de margen (la primera vez descarga el descifrador JS)
-    try {
-      final manifest = await _ytClient.videos.streamsClient
-          .getManifest(vid)
-          .timeout(const Duration(seconds: 22));
-      final audioStreams = manifest.audioOnly.toList()
-        ..sort((a, b) => a.bitrate.compareTo(b.bitrate));
-
-      // Preferir MP4 de bitrate medio (arranca mas rapido en movil y pesa poco si toca cachear)
-      final mp4s = audioStreams
-          .where((s) => s.container.name.toLowerCase() == 'mp4')
-          .toList();
-      final chosenInfos = <yt.StreamInfo>[];
-      if (mp4s.isNotEmpty) {
-        chosenInfos.add(mp4s[mp4s.length ~/ 2]);
-        if (mp4s.length > 1) chosenInfos.add(mp4s.first);
-      }
-      if (audioStreams.isNotEmpty) {
-        final alt = audioStreams.firstWhere(
-          (s) => !chosenInfos.contains(s),
-          orElse: () => audioStreams.first,
-        );
-        if (!chosenInfos.contains(alt)) chosenInfos.add(alt);
-      }
-      if (manifest.muxed.isNotEmpty) {
-        final muxed = manifest.muxed.toList()
-          ..sort((a, b) => a.bitrate.compareTo(b.bitrate));
-        chosenInfos.add(muxed.first);
-      }
-
+    // Capa 3: youtube_explode_dart con 22s de margen
+    final chosenInfos = await _fetchExplodeAudioInfos(vid, diag: diag);
+    if (chosenInfos.isNotEmpty) {
       if (explodeFallbackOut != null) {
         explodeFallbackOut.addAll(chosenInfos);
       }
-
       final expCandidates = chosenInfos
           .map((s) => _OnlineStreamCandidate(
                 url: s.url.toString(),
                 headers: const {},
-                sourceLabel: 'explode',
+                sourceLabel: s.container.name.toLowerCase() == 'mp4' ? 'explode-m4a' : 'explode-webm',
               ))
           .toList();
-      if (expCandidates.isNotEmpty) {
-        _streamCandidatesCache[vid] = expCandidates;
-        _streamUrlExpMs[vid] = now + (45 * 60 * 1000);
-        return expCandidates;
-      }
-    } catch (e) {
-      final msg = e.toString().replaceAll(RegExp(r'\s+'), ' ');
-      diag.add('exp:${msg.length > 26 ? msg.substring(0, 26) : msg}');
+      _streamCandidatesCache[vid] = expCandidates;
+      _streamUrlExpMs[vid] = now + (45 * 60 * 1000);
+      return expCandidates;
     }
 
     if (diag.isNotEmpty) {
       _lastOnlineDetail = diag.join(' | ');
     }
 
-    // Ultimo intento con los enlaces sin sondear si hubo alguno
     if (allFast.isNotEmpty) {
       return allFast.take(3).toList();
     }
@@ -3797,16 +3919,80 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           useCrossfade: useCrossfade,
         );
       } catch (directErr) {
-        // Respaldo: si el stream directo dio 403/error y tenemos StreamInfo de explode, bajar audio compacto
-        if (track.isOnline && cachedLocalFile == null && explodeInfos.isNotEmpty) {
+        // Respaldo total contra "(0) Source error" en ExoPlayer
+        if (track.isOnline && cachedLocalFile == null) {
           if (reqToken != _playRequestToken) return;
           final vid = track.onlineVideoId ?? '';
-          final downloaded = await _downloadExplodeStreamToCache(vid, explodeInfos.first);
-          if (reqToken != _playRequestToken) return;
-          if (downloaded != null) {
+          _streamCandidatesCache.remove(vid);
+          String? fallbackFile;
+
+          // Plan B1: descargar en cache local con HttpClient el candidato no-HLS que ya respondio bien
+          if (onlineStreams != null) {
+            for (final cand in onlineStreams.where((c) => !c.isHls).take(2)) {
+              fallbackFile = await _downloadCandidateToCache(vid, cand);
+              if (reqToken != _playRequestToken) return;
+              if (fallbackFile != null) break;
+            }
+          }
+
+          // Plan B2: si aun no se consulto youtube_explode_dart, consultarlo ahora y probar setUrl o cache local
+          if (fallbackFile == null) {
+            if (explodeInfos.isEmpty) {
+              final freshInfos = await _fetchExplodeAudioInfos(vid);
+              if (reqToken != _playRequestToken) return;
+              explodeInfos.addAll(freshInfos);
+            }
+
+            if (explodeInfos.isNotEmpty) {
+              bool playedFromExplodeUrl = false;
+              try {
+                final expStreams = explodeInfos
+                    .map((s) => _OnlineStreamCandidate(
+                          url: s.url.toString(),
+                          headers: const {},
+                          sourceLabel: s.container.name.toLowerCase() == 'mp4'
+                              ? 'explode-m4a'
+                              : 'explode-webm',
+                        ))
+                    .toList();
+                await _audioHandler.playMediaTrack(
+                  path: track.path,
+                  onlineStreams: expStreams,
+                  title: track.title,
+                  artist: track.artist,
+                  album: track.folder,
+                  artUri: art,
+                  queueItems: mediaQueue,
+                  queueIndex: curIdx,
+                  volume: _effectivePlayerGain,
+                  speed: _speed,
+                  repeatOne: _repeat,
+                  useCrossfade: useCrossfade,
+                );
+                playedFromExplodeUrl = true;
+              } catch (_) {}
+
+              if (playedFromExplodeUrl) {
+                // Ya arranco directo con explode
+              } else {
+                for (final info in explodeInfos.take(3)) {
+                  fallbackFile = await _downloadExplodeStreamToCache(vid, info);
+                  if (reqToken != _playRequestToken) return;
+                  if (fallbackFile != null) break;
+                }
+                if (fallbackFile == null) {
+                  throw directErr;
+                }
+              }
+            } else {
+              throw directErr;
+            }
+          }
+
+          if (fallbackFile != null) {
             await _audioHandler.playMediaTrack(
               path: track.path,
-              localFilePath: downloaded,
+              localFilePath: fallbackFile,
               title: track.title,
               artist: track.artist,
               album: track.folder,
@@ -3818,8 +4004,6 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
               repeatOne: _repeat,
               useCrossfade: useCrossfade,
             );
-          } else {
-            rethrow;
           }
         } else {
           rethrow;
@@ -5372,7 +5556,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     );
   }
 
-  Widget _buildBigCover(MediaTrack? track, double size) {
+  Widget _buildBigCover(MediaTrack? track, double width, {double? height}) {
+    final h = height ?? width;
     final acc = _playerAccent;
     final coverFile = (track?.coverPath != null) ? File(track!.coverPath!) : null;
     Widget inner;
@@ -5382,8 +5567,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         borderRadius: BorderRadius.circular(18),
         child: Image.file(
           coverFile,
-          width: size,
-          height: size,
+          width: width,
+          height: h,
           fit: BoxFit.cover,
         ),
       );
@@ -5392,22 +5577,22 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         borderRadius: BorderRadius.circular(18),
         child: Image.network(
           track.remoteArtUrl!,
-          width: size,
-          height: size,
+          width: width,
+          height: h,
           fit: BoxFit.cover,
           errorBuilder: (_, __, ___) => Container(
-            width: size,
-            height: size,
+            width: width,
+            height: h,
             color: _surfaceAlt,
-            child: Icon(Icons.headphones_rounded, size: size * 0.36, color: acc),
+            child: Icon(Icons.headphones_rounded, size: min(width, h) * 0.36, color: acc),
           ),
         ),
       );
     } else if (_hasLogoAsset) {
       inner = Container(
-        width: size,
-        height: size,
-        padding: EdgeInsets.all(size * 0.08),
+        width: width,
+        height: h,
+        padding: EdgeInsets.all(min(width, h) * 0.08),
         decoration: BoxDecoration(
           color: Colors.white,
           borderRadius: BorderRadius.circular(18),
@@ -5419,8 +5604,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       );
     } else {
       inner = Container(
-        width: size,
-        height: size,
+        width: width,
+        height: h,
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(18),
           gradient: LinearGradient(
@@ -5433,13 +5618,13 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           ),
           border: Border.all(color: withA(Colors.white, widget.darkMode ? 0.12 : 0.6)),
         ),
-        child: Icon(Icons.headphones_rounded, size: size * 0.36, color: acc),
+        child: Icon(Icons.headphones_rounded, size: min(width, h) * 0.36, color: acc),
       );
     }
 
     return AnimatedScale(
-      scale: _isPlaying ? 1.0 : 0.93,
-      duration: const Duration(milliseconds: 340),
+      scale: _isPlaying ? 1.0 : 0.97,
+      duration: const Duration(milliseconds: 300),
       curve: Curves.easeOutCubic,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 360),
@@ -5448,8 +5633,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           borderRadius: BorderRadius.circular(18),
           boxShadow: [
             BoxShadow(
-              color: withA(acc, _isPlaying ? 0.36 : 0.10),
-              blurRadius: _isPlaying ? 34 : 16,
+              color: withA(acc, _isPlaying ? 0.38 : 0.14),
+              blurRadius: _isPlaying ? 34 : 18,
               spreadRadius: _isPlaying ? -2 : -6,
               offset: const Offset(0, 14),
             ),
@@ -7829,8 +8014,6 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     final isFav = _favorites.contains(track.path);
     final acc = _playerAccent;
     final screenH = MediaQuery.of(context).size.height;
-    final screenW = MediaQuery.of(context).size.width;
-    final coverSize = min(screenW - 44.0, screenH * 0.43);
     final dark = widget.darkMode;
 
     return GestureDetector(
@@ -7851,7 +8034,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       },
       child: SafeArea(
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(22, 6, 22, 14),
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
           child: Column(
             children: [
               // Cabecera: v  |  contexto  |  ...
@@ -7887,22 +8070,36 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                 ],
               ),
 
-              const Spacer(flex: 2),
+              const SizedBox(height: 10),
 
-              // Portada grande (o disco de vinilo grande si el modo vinilo esta activo)
-              AnimatedSwitcher(
-                duration: const Duration(milliseconds: 280),
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeIn,
-                child: KeyedSubtree(
-                  key: ValueKey('art_${_vinylMode}_${track.path}'),
-                  child: _vinylMode
-                      ? _buildVinylDisc(track, coverSize)
-                      : _buildBigCover(track, coverSize),
+              // Portada protagonista extra grande que ocupa todo el espacio disponible
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final availW = constraints.maxWidth;
+                    final availH = constraints.maxHeight;
+                    final coverW = availW;
+                    final coverH = min(availH, availW * 1.12);
+                    final vinylSize = min(availW, availH);
+
+                    return Center(
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 280),
+                        switchInCurve: Curves.easeOutCubic,
+                        switchOutCurve: Curves.easeIn,
+                        child: KeyedSubtree(
+                          key: ValueKey('art_${_vinylMode}_${track.path}'),
+                          child: _vinylMode
+                              ? _buildVinylDisc(track, vinylSize)
+                              : _buildBigCover(track, coverW, height: coverH),
+                        ),
+                      ),
+                    );
+                  },
                 ),
               ),
 
-              const Spacer(flex: 2),
+              const SizedBox(height: 18),
 
               // Titulo, artista (limpio, sin texto extra debajo) y favorito
               Row(
@@ -8061,7 +8258,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                 ],
               ),
 
-              const Spacer(flex: 1),
+              const SizedBox(height: 16),
 
               // Fila inferior: Izquierda = Dispositivo Bluetooth conectado | Derecha = SOLO boton Compartir
               Row(
