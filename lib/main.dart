@@ -3271,7 +3271,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         return false;
       }
 
-      sink = partFile.openWrite();
+      final outSink = partFile.openWrite();
+      sink = outSink;
       int received = 0;
       int lastEmitMs = 0;
       bool checkedHead = false;
@@ -3284,7 +3285,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
               return false; // HTML o JSON disfrazado
             }
           }
-          sink!.add(chunk);
+          outSink.add(chunk);
           received += chunk.length;
           final now = DateTime.now().millisecondsSinceEpoch;
           if (knownTotal != null && knownTotal > 0 && now - lastEmitMs > 180) {
@@ -3300,7 +3301,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         final total = firstResp.contentLength > 0 ? firstResp.contentLength : null;
         final valid = await writeRespStream(firstResp, total);
         if (!valid) {
-          await sink.close();
+          await outSink.close();
           sink = null;
           return false;
         }
@@ -3314,7 +3315,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         }
         final validFirst = await writeRespStream(firstResp, totalSize);
         if (!validFirst) {
-          await sink.close();
+          await outSink.close();
           sink = null;
           return false;
         }
@@ -3344,7 +3345,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
             } catch (_) {
               retries++;
               if (retries > 2) {
-                await sink.close();
+                await outSink.close();
                 sink = null;
                 return false;
               }
@@ -3353,8 +3354,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         }
       }
 
-      await sink.flush();
-      await sink.close();
+      await outSink.flush();
+      await outSink.close();
       sink = null;
       return received > 4096;
     } catch (_) {
