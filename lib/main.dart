@@ -161,6 +161,8 @@ class SystemVolumeBridge {
     required String destPath,
     int? contentLength,
     bool isGoogleVideo = false,
+    bool resumeFromFile = false,
+    String stage = 'Descargando',
   }) async {
     if (!Platform.isAndroid) return const {'ok': false, 'error': 'no_android'};
     try {
@@ -171,6 +173,8 @@ class SystemVolumeBridge {
         'destPath': destPath,
         'contentLength': contentLength ?? -1,
         'isGoogleVideo': isGoogleVideo,
+        'resumeFromFile': resumeFromFile,
+        'stage': stage,
       });
       if (res is Map) return Map<String, dynamic>.from(res);
     } catch (e) {
@@ -235,6 +239,7 @@ class _OnlineStreamCandidate {
   final String sourceLabel;
   final bool isHls;
   final int? contentLength;
+  final String? itag;
 
   const _OnlineStreamCandidate({
     required this.url,
@@ -242,6 +247,7 @@ class _OnlineStreamCandidate {
     required this.sourceLabel,
     this.isHls = false,
     this.contentLength,
+    this.itag,
   });
 }
 
@@ -2724,6 +2730,14 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         return (qLen != null && qLen > 0) ? qLen : null;
       }
 
+      String? itagOf(Map<String, dynamic> m) {
+        final rawTag = m['itag']?.toString() ?? '';
+        if (rawTag.isNotEmpty) return rawTag;
+        final u = Uri.tryParse(m['url']?.toString() ?? '');
+        final qTag = u?.queryParameters['itag'] ?? '';
+        return qTag.isNotEmpty ? qTag : null;
+      }
+
       final out = <_OnlineStreamCandidate>[];
       for (final m in mp4Audios.take(2)) {
         out.add(_OnlineStreamCandidate(
@@ -2731,6 +2745,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           headers: baseHeaders,
           sourceLabel: '$clientName-m4a',
           contentLength: lenOf(m),
+          itag: itagOf(m),
         ));
       }
       for (final m in otherAudios.take(1)) {
@@ -2739,6 +2754,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           headers: baseHeaders,
           sourceLabel: '$clientName-webm',
           contentLength: lenOf(m),
+          itag: itagOf(m),
         ));
       }
 
@@ -2765,6 +2781,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
             headers: baseHeaders,
             sourceLabel: '$clientName-muxed',
             contentLength: lenOf(muxed.first),
+            itag: itagOf(muxed.first),
           ));
         }
       }
@@ -2790,10 +2807,12 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       'https://api.piped.private.coffee',
       'https://pipedapi.adminforge.de',
       'https://pipedapi.leptons.xyz',
+      'https://pipedapi.r4fo.com',
     ];
     const invidiousHosts = [
       'https://inv.nadeko.net',
       'https://yewtu.be',
+      'https://invidious.nerdvpn.de',
     ];
 
     Future<List<_OnlineStreamCandidate>> queryPiped(String host) async {
@@ -3166,6 +3185,21 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       ),
       _fetchInnertubeStreams(
         videoId: vid,
+        clientName: 'ANDROID_TESTSUITE',
+        clientVersion: '1.9',
+        clientIdHeader: '30',
+        userAgent:
+            'com.google.android.youtube/1.9 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001) gzip',
+        extraClientFields: {
+          'androidSdkVersion': 33,
+          'osName': 'Android',
+          'osVersion': '13',
+        },
+        visitorData: visitorData,
+        diag: diag,
+      ),
+      _fetchInnertubeStreams(
+        videoId: vid,
         clientName: 'ANDROID_MUSIC',
         clientVersion: '7.27.52',
         clientIdHeader: '21',
@@ -3253,6 +3287,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                 headers: const {},
                 sourceLabel: s.container.name.toLowerCase() == 'mp4' ? 'explode-m4a' : 'explode-webm',
                 contentLength: s.size.totalBytes > 0 ? s.size.totalBytes : null,
+                itag: s.tag.toString(),
               ))
           .toList();
       _streamCandidatesCache[vid] = expCandidates;
@@ -3968,8 +4003,32 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
 
     final workBase = '${_cacheDir.isNotEmpty ? _cacheDir : _docsDir}/dl_work_${vid}_$ts';
     File? workFile;
+    final diagLog = <String>[];
 
     bool isCancelled() => _cancelledDownloads.contains(dlId);
+
+    void updateStage(String stage, {double? progress, int? received, int? total}) {
+      if (!mounted || isCancelled()) return;
+      final prev = _downloadingProgress[track.path];
+      _setDownloadState(
+        track.path,
+        _DownloadJobState(
+          downloadId: dlId,
+          progress: progress ?? prev?.progress ?? 0.02,
+          receivedBytes: received ?? prev?.receivedBytes ?? 0,
+          totalBytes: total ?? prev?.totalBytes ?? 0,
+          speedBps: 0,
+          stage: stage,
+        ),
+      );
+    }
+
+    String? extractItag(_OnlineStreamCandidate c) {
+      if (c.itag != null && c.itag!.isNotEmpty) return c.itag;
+      final u = Uri.tryParse(c.url);
+      final q = u?.queryParameters['itag'] ?? '';
+      return q.isNotEmpty ? q : null;
+    }
 
     try {
       final artistClean = track.artist.trim();
@@ -3994,89 +4053,101 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         await File(copiedFromCache).copy(workFile.path);
         ok = await workFile.exists() && await workFile.length() > 4096;
         if (ok) {
-          _setDownloadState(
-            track.path,
-            _DownloadJobState(downloadId: dlId, progress: 0.92, stage: 'Guardando'),
-          );
+          updateStage('Guardando', progress: 0.92);
         }
       }
 
-      Future<bool> runCandidate(_OnlineStreamCandidate cand) async {
+      // Motor 1 (Directo con Reanudacion real + refresco automatico de URL si YouTube frena a mitad de camino)
+      Future<bool> runDirectResumable(_OnlineStreamCandidate initialCand, {String label = 'Descargando'}) async {
         if (isCancelled()) return false;
-        if (cand.isHls) {
-          final pf = File('$workBase.hls_tmp');
-          workFile = pf;
-          if (Platform.isAndroid) {
-            final res = await SystemVolumeBridge.downloadHlsNative(
-              id: dlId,
-              url: cand.url,
-              headers: cand.headers,
-              destPath: pf.path,
-            );
-            if (isCancelled()) return false;
-            if (res['ok'] == true && await pf.exists() && await pf.length() > 4096) {
-              ext = res['ext']?.toString() ?? 'm4a';
-              return true;
-            }
-          } else {
-            final hlsExt = await _downloadHlsAudioWithProgress(cand, pf, (p) {
-              if (mounted && !isCancelled()) {
-                _setDownloadState(
-                  track.path,
-                  _DownloadJobState(downloadId: dlId, progress: p, stage: 'HLS'),
-                );
-              }
-            });
-            if (hlsExt != null && await pf.exists() && await pf.length() > 4096) {
-              ext = hlsExt;
-              return true;
-            }
-          }
-          try {
-            if (await pf.exists()) await pf.delete();
-          } catch (_) {}
-          return false;
-        }
-
-        // Candidato directo (M4A / MP3 / WebM / Proxy)
-        ext = cand.sourceLabel.contains('mp3')
+        ext = initialCand.sourceLabel.contains('mp3')
             ? 'mp3'
-            : (cand.sourceLabel.contains('webm') ? 'webm' : 'm4a');
+            : (initialCand.sourceLabel.contains('webm') ? 'webm' : 'm4a');
         final pf = File('$workBase.$ext');
         workFile = pf;
 
-        if (Platform.isAndroid) {
-          final uri = Uri.tryParse(cand.url);
-          final clen = cand.contentLength ?? int.tryParse(uri?.queryParameters['clen'] ?? '');
-          final res = await SystemVolumeBridge.downloadDirectNative(
-            id: dlId,
-            url: cand.url,
-            headers: cand.headers,
-            destPath: pf.path,
-            contentLength: clen,
-            isGoogleVideo: (uri?.host ?? '').contains('googlevideo.com'),
-          );
-          if (isCancelled()) return false;
-          if (res['ok'] == true && await pf.exists() && await pf.length() > 4096) {
-            return true;
-          }
-        } else {
+        if (!Platform.isAndroid) {
           final got = await _downloadUrlWithProgress(
-            cand,
+            initialCand,
             pf,
             (p) {
               if (mounted && !isCancelled()) {
                 _setDownloadState(
                   track.path,
-                  _DownloadJobState(downloadId: dlId, progress: p, stage: 'Descargando'),
+                  _DownloadJobState(downloadId: dlId, progress: p, stage: label),
                 );
               }
             },
             estimatedBytes: estBytes,
           );
-          if (got && await pf.exists() && await pf.length() > 4096) {
+          if (got && await pf.exists() && await pf.length() > 4096) return true;
+          try { if (await pf.exists()) await pf.delete(); } catch (_) {}
+          return false;
+        }
+
+        var activeCand = initialCand;
+        final baseItag = extractItag(initialCand);
+        var resumeFile = false;
+        var lastPartial = 0;
+
+        // Hasta 3 reanudaciones con enlace fresco si el servidor corta a mitad (ej: 24% -> 52% -> 80% -> 100%)
+        for (int wave = 0; wave < 4; wave++) {
+          if (isCancelled()) return false;
+          final uri = Uri.tryParse(activeCand.url);
+          final clen = activeCand.contentLength ?? int.tryParse(uri?.queryParameters['clen'] ?? '');
+          final waveStage = wave == 0 ? label : 'Reanudando';
+          if (wave > 0) {
+            updateStage('Reanudando...', received: lastPartial, total: clen ?? 0);
+          }
+
+          final res = await SystemVolumeBridge.downloadDirectNative(
+            id: dlId,
+            url: activeCand.url,
+            headers: activeCand.headers,
+            destPath: pf.path,
+            contentLength: clen,
+            isGoogleVideo: (uri?.host ?? '').contains('googlevideo.com'),
+            resumeFromFile: resumeFile,
+            stage: waveStage,
+          );
+          if (isCancelled()) return false;
+
+          if (res['ok'] == true && await pf.exists() && await pf.length() > 4096) {
             return true;
           }
+
+          final partial = (res['partialBytes'] as num?)?.toInt() ?? 0;
+          final errStr = res['error']?.toString() ?? 'err';
+          diagLog.add('${activeCand.sourceLabel}:$errStr');
+
+          // Si avanzo bytes reales y conocemos el itag exacto, refrescar enlace y continuar desde el mismo byte!
+          final madeRealProgress = partial > lastPartial + 32768;
+          if (madeRealProgress && baseItag != null && wave < 3) {
+            lastPartial = partial;
+            resumeFile = true;
+            updateStage('Reconectando...', received: partial, total: clen ?? 0);
+            _streamCandidatesCache.remove(vid);
+            final fresh = await _resolveOnlineCandidates(track)
+                .timeout(const Duration(seconds: 16), onTimeout: () => <_OnlineStreamCandidate>[]);
+            if (isCancelled()) return false;
+            final match = fresh.cast<_OnlineStreamCandidate?>().firstWhere(
+              (c) {
+                if (c == null || c.isHls) return false;
+                final tag = extractItag(c);
+                if (tag != baseItag) return false;
+                if (clen != null && c.contentLength != null && (c.contentLength! - clen).abs() > 1024) {
+                  return false;
+                }
+                return true;
+              },
+              orElse: () => null,
+            );
+            if (match != null) {
+              activeCand = match;
+              continue;
+            }
+          }
+          break;
         }
 
         try {
@@ -4085,78 +4156,119 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         return false;
       }
 
+      // Motor 2 (HLS nativo OkHttp HTTP/2 con timeout estricto por segmento)
+      Future<bool> runHls(_OnlineStreamCandidate cand) async {
+        if (isCancelled()) return false;
+        final pf = File('$workBase.hls_tmp');
+        workFile = pf;
+        updateStage('Probando HLS...', progress: 0.02, received: 0, total: 0);
+        if (Platform.isAndroid) {
+          final res = await SystemVolumeBridge.downloadHlsNative(
+            id: dlId,
+            url: cand.url,
+            headers: cand.headers,
+            destPath: pf.path,
+          );
+          if (isCancelled()) return false;
+          if (res['ok'] == true && await pf.exists() && await pf.length() > 4096) {
+            ext = res['ext']?.toString() ?? 'm4a';
+            return true;
+          }
+          diagLog.add('HLS:${res['error'] ?? 'fail'}');
+        } else {
+          final hlsExt = await _downloadHlsAudioWithProgress(cand, pf, (p) {
+            if (mounted && !isCancelled()) {
+              _setDownloadState(
+                track.path,
+                _DownloadJobState(downloadId: dlId, progress: p, stage: 'HLS'),
+              );
+            }
+          });
+          if (hlsExt != null && await pf.exists() && await pf.length() > 4096) {
+            ext = hlsExt;
+            return true;
+          }
+        }
+        try {
+          if (await pf.exists()) await pf.delete();
+        } catch (_) {}
+        return false;
+      }
+
       if (!ok && !isCancelled()) {
+        // Para descargar, siempre pedir enlaces frescos para evitar tokens viejos o ya limitados
+        _streamCandidatesCache.remove(vid);
         final explodeInfos = <yt.StreamInfo>[];
-        var candidates = await _resolveOnlineCandidates(
+        final candidates = await _resolveOnlineCandidates(
           track,
           explodeFallbackOut: explodeInfos,
-        ).timeout(const Duration(seconds: 26), onTimeout: () => <_OnlineStreamCandidate>[]);
+        ).timeout(const Duration(seconds: 22), onTimeout: () => <_OnlineStreamCandidate>[]);
 
         if (isCancelled()) return;
 
-        // Orden inteligente para descarga:
-        // 1) Cobalt/Piped/Invidious + Innertube M4A directos (con motor paralelo 3 hilos)
-        // 2) HLS paralelo 4 hilos (nunca frenado por YouTube)
-        // 3) Muxed / WebM / otros
-        final directCands = candidates.where((c) => !c.isHls).toList();
+        // Separar por tipo:
+        // 1) Espejos/proxies sin bloqueo de googlevideo (Cobalt, Piped, Invidious proxy)
+        // 2) Directos M4A/WebM de Innertube (ANDROID_VR, ANDROID_TESTSUITE, ANDROID_MUSIC, IOS)
+        // 3) HLS (IOS .m3u8)
+        final mirrorCands = candidates
+            .where((c) => !c.isHls && (c.sourceLabel.contains('cobalt') || c.sourceLabel.contains('piped') || c.sourceLabel.contains('invidious')))
+            .toList();
+        final directYtCands = candidates
+            .where((c) => !c.isHls && !mirrorCands.contains(c))
+            .toList();
         final hlsCands = candidates.where((c) => c.isHls).toList();
 
-        // Probar los 2 mejores directos primero
-        for (final cand in directCands.take(2)) {
-          if (await runCandidate(cand)) {
+        // A) Probar primero hasta 2 fuentes directas de YouTube con OkHttp HTTP/2 Resumable
+        for (final cand in directYtCands.take(2)) {
+          if (await runDirectResumable(cand, label: 'Descargando')) {
             ok = true;
             break;
           }
           if (isCancelled()) return;
+          updateStage('Cambiando ruta...', progress: 0.02, received: 0, total: 0);
         }
 
-        // Si los directos estaban frenados por YouTube, saltar directo a HLS paralelo 4 hilos (muy rapido)
+        // B) Si YouTube directo fallo, probar HLS nativo (iOS .m3u8, no sufre freno de descarga progresiva)
+        if (!ok && !isCancelled() && hlsCands.isNotEmpty) {
+          for (final cand in hlsCands.take(2)) {
+            if (await runHls(cand)) {
+              ok = true;
+              break;
+            }
+            if (isCancelled()) return;
+          }
+        }
+
+        // C) Probar espejos independientes (Cobalt / Piped / Invidious Proxy) que no pasan por googlevideo en tu red
+        if (!ok && !isCancelled() && mirrorCands.isNotEmpty) {
+          for (final cand in mirrorCands.take(3)) {
+            updateStage('Probando espejo...', progress: 0.02, received: 0, total: 0);
+            if (await runDirectResumable(cand, label: 'Espejo')) {
+              ok = true;
+              break;
+            }
+            if (isCancelled()) return;
+          }
+        }
+
+        // D) Probar otra variante directa restante (ej: muxed o webm)
+        if (!ok && !isCancelled() && directYtCands.length > 2) {
+          updateStage('Probando alterno...', progress: 0.02, received: 0, total: 0);
+          if (await runDirectResumable(directYtCands[2], label: 'Alterno')) {
+            ok = true;
+          }
+        }
+
+        // E) Respaldo final con youtube_explode_dart (primero via OkHttp Resumable, luego stream directo con watchdog)
         if (!ok && !isCancelled()) {
-          for (final cand in hlsCands) {
-            if (await runCandidate(cand)) {
-              ok = true;
-              break;
-            }
-            if (isCancelled()) return;
-          }
-        }
-
-        // Luego el resto de candidatos directos (mirrors / proxies / muxed / webm)
-        if (!ok && !isCancelled() && directCands.length > 2) {
-          for (final cand in directCands.skip(2)) {
-            if (await runCandidate(cand)) {
-              ok = true;
-              break;
-            }
-            if (isCancelled()) return;
-          }
-        }
-
-        // Si venia de cache vieja y todo fallo, limpiar cache y reintentar una vez fresco
-        if (!ok && !isCancelled() && _streamCandidatesCache.containsKey(vid)) {
-          _streamCandidatesCache.remove(vid);
-          candidates = await _resolveOnlineCandidates(
-            track,
-            explodeFallbackOut: explodeInfos,
-          ).timeout(const Duration(seconds: 22), onTimeout: () => <_OnlineStreamCandidate>[]);
-          for (final cand in candidates.take(4)) {
-            if (await runCandidate(cand)) {
-              ok = true;
-              break;
-            }
-            if (isCancelled()) return;
-          }
-        }
-
-        // Respaldo final: youtube_explode_dart usando primero el motor nativo multi-hilo, y luego stream directo con watchdog
-        if (!ok && !isCancelled()) {
+          updateStage('Respaldo...', progress: 0.02, received: 0, total: 0);
           if (explodeInfos.isEmpty) {
             final freshInfos = await _fetchExplodeAudioInfos(vid);
             if (isCancelled()) return;
             explodeInfos.addAll(freshInfos);
           }
 
-          for (final chosenInfo in explodeInfos.take(3)) {
+          for (final chosenInfo in explodeInfos.take(2)) {
             if (isCancelled()) return;
             final container = chosenInfo.container.name.toLowerCase();
             final expCand = _OnlineStreamCandidate(
@@ -4164,14 +4276,14 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
               headers: const {},
               sourceLabel: container == 'mp4' ? 'explode-m4a' : 'explode-webm',
               contentLength: chosenInfo.size.totalBytes > 0 ? chosenInfo.size.totalBytes : null,
+              itag: chosenInfo.tag.toString(),
             );
-            if (await runCandidate(expCand)) {
+            if (await runDirectResumable(expCand, label: 'Respaldo')) {
               ok = true;
               break;
             }
             if (isCancelled()) return;
 
-            // Ultimo recurso: stream client de youtube_explode_dart con watchdog de 7s anti-congelamiento
             ext = container == 'mp4' ? 'm4a' : (container == 'webm' ? 'webm' : 'mp4');
             final pf = File('$workBase.$ext');
             workFile = pf;
@@ -4209,8 +4321,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                     ),
                   );
                 }
-                if (now - winStartMs >= 7000) {
-                  if (winBytes < 20480) throw Exception('Stream lento');
+                if (now - winStartMs >= 8000) {
+                  if (winBytes < 16384) throw Exception('Lento');
                   winStartMs = now;
                   winBytes = 0;
                 }
@@ -4222,7 +4334,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                 ok = true;
                 break;
               }
-            } catch (_) {
+            } catch (e) {
+              diagLog.add('expStream:${e.toString().split('\n').first}');
               try {
                 await sink?.close();
               } catch (_) {}
@@ -4244,13 +4357,13 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
 
       final readyWorkFile = workFile;
       if (!ok || readyWorkFile == null || !await readyWorkFile.exists() || await readyWorkFile.length() <= 4096) {
-        throw Exception(_lastOnlineDetail ?? 'Sin servidor disponible ahora');
+        final detail = diagLog.isNotEmpty
+            ? diagLog.take(3).join(' · ')
+            : (_lastOnlineDetail ?? 'Sin servidor disponible');
+        throw Exception(detail);
       }
 
-      _setDownloadState(
-        track.path,
-        _DownloadJobState(downloadId: dlId, progress: 0.97, stage: 'Portada'),
-      );
+      updateStage('Guardando portada...', progress: 0.97);
 
       // Descargar portada permanente e incrustar portada + artista + titulo dentro del archivo .m4a
       final savedCover = await _savePermanentCoverForOnline(track, vid);
@@ -4354,8 +4467,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       _dlIdToTrackPath.remove(dlId);
       _setDownloadState(track.path, null);
       if (mounted && !isCancelled()) {
-        final msg = e.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
-        final brief = msg.length > 52 ? msg.substring(0, 52) : msg;
+        final msg = e.toString().replaceAll('Exception: ', '').replaceAll(RegExp(r'\s+'), ' ').trim();
+        final brief = msg.length > 68 ? msg.substring(0, 68) : msg;
         _showSnack('No se pudo descargar ($brief)');
       }
     }
@@ -7236,7 +7349,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                                                 final job = progMap[t.path];
                                                 if (job != null) {
                                                   final parts = <String>[
-                                                    job.progress > 0.01 ? '${(job.progress * 100).round()}%' : job.stage,
+                                                    if (job.progress > 0.02) '${(job.progress * 100).round()}%',
+                                                    if (job.stage.isNotEmpty && job.stage != 'Descargando') job.stage,
                                                     if (job.sizeLabel.isNotEmpty) job.sizeLabel,
                                                     if (job.speedLabel.isNotEmpty) job.speedLabel,
                                                   ];
