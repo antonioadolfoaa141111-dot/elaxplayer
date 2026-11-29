@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -1610,9 +1611,21 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   List<LyricLine> _currentLyrics = [];
   int _lastScrolledLyricIdx = -1;
 
-  // Descargas desde el buscador en linea
-  final Map<String, double> _downloadingProgress = {};
+  // Descargas desde el buscador en linea (ValueNotifier para no reconstruir toda la pantalla al descargar)
+  final ValueNotifier<Map<String, double>> _downloadingProgressNotifier =
+      ValueNotifier<Map<String, double>>({});
+  Map<String, double> get _downloadingProgress => _downloadingProgressNotifier.value;
   Map<String, String> _downloadedOnlineIds = {};
+
+  void _setDownloadProgress(String path, double? progress) {
+    final next = Map<String, double>.from(_downloadingProgressNotifier.value);
+    if (progress == null) {
+      next.remove(path);
+    } else {
+      next[path] = progress;
+    }
+    _downloadingProgressNotifier.value = next;
+  }
 
   // Video pantalla completa y gestos
   bool _videoFullscreen = false;
@@ -1637,7 +1650,10 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   int _sleepRemainingSec = 0;
   Timer? _clockTimer;
   int _statsAccumSec = 0;
-  double? _draggingSeekSec;
+  final ValueNotifier<double?> _draggingSeekNotifier = ValueNotifier<double?>(null);
+  final ValueNotifier<bool> _sheetOpenNotifier = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _sheetFullNotifier = ValueNotifier<bool>(false);
+  String _extDownloadsDir = '';
 
   StreamSubscription<bool>? _playingSub;
   final Random _rng = Random();
@@ -1661,9 +1677,10 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     super.initState();
     _sheetController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 300),
-      reverseDuration: const Duration(milliseconds: 260),
+      duration: const Duration(milliseconds: 260),
+      reverseDuration: const Duration(milliseconds: 220),
     );
+    _sheetController.addListener(_onSheetAnimTick);
     _vinylController = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 14),
@@ -1672,11 +1689,31 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     _initEverything();
   }
 
+  void _onSheetAnimTick() {
+    final v = _sheetController.value;
+    final open = v > 0.005;
+    final full = v >= 0.995;
+    if (_sheetOpenNotifier.value != open) {
+      _sheetOpenNotifier.value = open;
+    }
+    if (_sheetFullNotifier.value != full) {
+      _sheetFullNotifier.value = full;
+    }
+  }
+
   Future<void> _initEverything() async {
     final tmp = await getTemporaryDirectory();
     final docs = await getApplicationDocumentsDirectory();
     _cacheDir = tmp.path;
     _docsDir = docs.path;
+    if (Platform.isAndroid) {
+      try {
+        final ext = await getExternalStorageDirectory();
+        if (ext != null) {
+          _extDownloadsDir = '${ext.path}/Music';
+        }
+      } catch (_) {}
+    }
     await _prepareLogoAsset();
     await _loadPrefs();
     final hwVol = await SystemVolumeBridge.init(
@@ -1953,6 +1990,13 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     await prefs.setString('downloaded_online_ids', jsonEncode(_downloadedOnlineIds));
   }
 
+  Future<void> _saveDailyStatsOnly() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('daily_seconds', jsonEncode(_dailySeconds));
+    } catch (_) {}
+  }
+
   Future<void> _applySavedEqualizer() async {
     await _audioHandler.applyEqualizerToBoth(
       enabled: _eqEnabled,
@@ -2026,7 +2070,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           final dayName = kWeekDays[(DateTime.now().weekday - 1).clamp(0, 6)];
           _dailySeconds[dayName] = (_dailySeconds[dayName] ?? 0) + 10;
           _statsAccumSec = 0;
-          _savePrefs();
+          unawaited(_saveDailyStatsOnly());
         }
       }
       if (_sleepRemainingSec > 0) {
@@ -2054,9 +2098,14 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     _audioHandler.onHeadphonesDisconnected = null;
     _ytClient.close();
     _videoController?.dispose();
+    _sheetController.removeListener(_onSheetAnimTick);
     _sheetController.dispose();
     _vinylController.dispose();
     _playerPageCtrl.dispose();
+    _draggingSeekNotifier.dispose();
+    _sheetOpenNotifier.dispose();
+    _sheetFullNotifier.dispose();
+    _downloadingProgressNotifier.dispose();
     _lyricsScrollCtrl.dispose();
     _musicSearchCtrl.dispose();
     _onlineSearchCtrl.dispose();
@@ -3105,33 +3154,39 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   }
 
   Future<Directory> _resolveDownloadDirectory() async {
-    if (Platform.isAndroid) {
-      final preferred = Directory('/storage/emulated/0/Music/relaxPlayer');
+    Future<Directory?> tryWritable(String dirPath) async {
+      if (dirPath.isEmpty) return null;
       try {
-        if (!await preferred.exists()) {
-          await preferred.create(recursive: true);
+        final d = Directory(dirPath);
+        if (!await d.exists()) {
+          await d.create(recursive: true);
         }
-        final probe = File('${preferred.path}/.write_test');
+        final probe = File('${d.path}/.rw_probe_${DateTime.now().millisecondsSinceEpoch}');
         await probe.writeAsString('ok');
         await probe.delete();
-        return preferred;
+        return d;
       } catch (_) {
-        // Intentar pedir acceso completo si aun no esta dado
-        try {
-          final st = await Permission.manageExternalStorage.status;
-          if (!st.isGranted) {
-            await Permission.manageExternalStorage.request();
-          }
-          if (!await preferred.exists()) {
-            await preferred.create(recursive: true);
-          }
-          final probe = File('${preferred.path}/.write_test');
-          await probe.writeAsString('ok');
-          await probe.delete();
-          return preferred;
-        } catch (_) {}
+        return null;
       }
     }
+
+    if (Platform.isAndroid) {
+      // 1) Carpeta publica Music/relaxPlayer (sin lanzar Ajustes que corten la descarga)
+      final d1 = await tryWritable('/storage/emulated/0/Music/relaxPlayer');
+      if (d1 != null) return d1;
+
+      // 2) Carpeta publica Download/relaxPlayer
+      final d2 = await tryWritable('/storage/emulated/0/Download/relaxPlayer');
+      if (d2 != null) return d2;
+
+      // 3) Carpeta externa propia de la app (siempre escribible en Android 10-15 sin permisos extra)
+      if (_extDownloadsDir.isNotEmpty) {
+        final d3 = await tryWritable(_extDownloadsDir);
+        if (d3 != null) return d3;
+      }
+    }
+
+    // 4) Respaldo garantizado en documentos internos de la app
     final fallback = Directory('$_docsDir/downloads');
     if (!await fallback.exists()) {
       await fallback.create(recursive: true);
@@ -3192,25 +3247,112 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     try {
       client = HttpClient();
       client.connectionTimeout = const Duration(seconds: 10);
-      final req = await client.getUrl(Uri.parse(cand.url)).timeout(const Duration(seconds: 10));
-      cand.headers.forEach((k, v) => req.headers.set(k, v));
-      final resp = await req.close().timeout(const Duration(seconds: 12));
-      if (resp.statusCode != 200 && resp.statusCode != 206) return false;
+      final uri = Uri.parse(cand.url);
+      const int chunkSize = 512 * 1024; // 512 KB evita el limite de velocidad de googlevideo.com
 
-      final total = resp.contentLength;
-      int received = 0;
+      // Primera peticion por rango para obtener tamanio total y arrancar a maxima velocidad
+      final firstReq = await client.getUrl(uri).timeout(const Duration(seconds: 10));
+      cand.headers.forEach((k, v) => firstReq.headers.set(k, v));
+      firstReq.headers.set(HttpHeaders.rangeHeader, 'bytes=0-${chunkSize - 1}');
+      final firstResp = await firstReq.close().timeout(const Duration(seconds: 12));
+
+      if (firstResp.statusCode != 200 && firstResp.statusCode != 206) {
+        try {
+          await firstResp.drain<void>();
+        } catch (_) {}
+        return false;
+      }
+
+      final ct = (firstResp.headers.contentType?.mimeType ?? '').toLowerCase();
+      if (ct.contains('html') || ct.contains('json') || ct.contains('xml') || ct.contains('javascript')) {
+        try {
+          await firstResp.drain<void>();
+        } catch (_) {}
+        return false;
+      }
+
       sink = partFile.openWrite();
+      int received = 0;
       int lastEmitMs = 0;
+      bool checkedHead = false;
 
-      await for (final chunk in resp.timeout(const Duration(seconds: 15))) {
-        sink.add(chunk);
-        received += chunk.length;
-        final now = DateTime.now().millisecondsSinceEpoch;
-        if (total > 0 && now - lastEmitMs > 120) {
-          lastEmitMs = now;
-          onProgress((received / total).clamp(0.02, 0.98));
+      Future<bool> writeRespStream(HttpClientResponse resp, int? knownTotal) async {
+        await for (final chunk in resp.timeout(const Duration(seconds: 18))) {
+          if (!checkedHead && chunk.isNotEmpty) {
+            checkedHead = true;
+            if (chunk[0] == 0x3C || chunk[0] == 0x7B) {
+              return false; // HTML o JSON disfrazado
+            }
+          }
+          sink!.add(chunk);
+          received += chunk.length;
+          final now = DateTime.now().millisecondsSinceEpoch;
+          if (knownTotal != null && knownTotal > 0 && now - lastEmitMs > 180) {
+            lastEmitMs = now;
+            onProgress((received / knownTotal).clamp(0.02, 0.98));
+          }
+        }
+        return true;
+      }
+
+      if (firstResp.statusCode == 200) {
+        // El servidor envio el archivo completo de una vez
+        final total = firstResp.contentLength > 0 ? firstResp.contentLength : null;
+        final valid = await writeRespStream(firstResp, total);
+        if (!valid) {
+          await sink.close();
+          sink = null;
+          return false;
+        }
+      } else {
+        // 206 Partial Content: leer rango total de Content-Range (ej: bytes 0-524287/4123456)
+        int? totalSize;
+        final cr = firstResp.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+        final m = RegExp(r'/(\d+)$').firstMatch(cr);
+        if (m != null) {
+          totalSize = int.tryParse(m.group(1) ?? '');
+        }
+        final validFirst = await writeRespStream(firstResp, totalSize);
+        if (!validFirst) {
+          await sink.close();
+          sink = null;
+          return false;
+        }
+
+        // Descargar el resto de bloques de 512 KB reutilizando la conexion TLS
+        if (totalSize != null && received < totalSize) {
+          int retries = 0;
+          while (received < totalSize) {
+            final endByte = min(received + chunkSize - 1, totalSize - 1);
+            try {
+              final req = await client.getUrl(uri).timeout(const Duration(seconds: 10));
+              cand.headers.forEach((k, v) => req.headers.set(k, v));
+              req.headers.set(HttpHeaders.rangeHeader, 'bytes=$received-$endByte');
+              final resp = await req.close().timeout(const Duration(seconds: 12));
+              if (resp.statusCode != 206 && resp.statusCode != 200) {
+                try {
+                  await resp.drain<void>();
+                } catch (_) {}
+                throw Exception('HTTP ${resp.statusCode}');
+              }
+              final before = received;
+              final okChunk = await writeRespStream(resp, totalSize);
+              if (!okChunk || received == before) {
+                throw Exception('Bloque vacío');
+              }
+              retries = 0;
+            } catch (_) {
+              retries++;
+              if (retries > 2) {
+                await sink.close();
+                sink = null;
+                return false;
+              }
+            }
+          }
         }
       }
+
       await sink.flush();
       await sink.close();
       sink = null;
@@ -3239,7 +3381,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       return;
     }
 
-    setState(() => _downloadingProgress[track.path] = -1.0);
+    _setDownloadProgress(track.path, -1.0);
     _showSnack('Descargando "${track.title}"...');
 
     File? partFile;
@@ -3261,105 +3403,119 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         if (cExt.isNotEmpty) ext = cExt;
         finalPath = '${dir.path}/$baseName.$ext';
         await File(copiedFromCache).copy(finalPath);
+        _setDownloadProgress(track.path, 0.92);
       } else {
+        // Limpiar cache expirado si tuviera enlaces viejos para esta descarga
         final explodeInfos = <yt.StreamInfo>[];
-        final candidates = await _resolveOnlineCandidates(
+        var candidates = await _resolveOnlineCandidates(
           track,
           explodeFallbackOut: explodeInfos,
         ).timeout(const Duration(seconds: 30), onTimeout: () => <_OnlineStreamCandidate>[]);
 
         bool ok = false;
-        // 1) Intentar descarga directa por HTTP con candidatos no-HLS
-        for (final cand in candidates.where((c) => !c.isHls)) {
-          ext = cand.sourceLabel.contains('webm') ? 'webm' : 'm4a';
-          finalPath = '${dir.path}/$baseName.$ext';
-          partFile = File('$finalPath.part');
-          ok = await _downloadUrlWithProgress(cand, partFile, (p) {
-            if (mounted) {
-              setState(() => _downloadingProgress[track.path] = p);
-            }
-          });
-          if (ok) break;
-          try {
-            if (await partFile.exists()) await partFile.delete();
-          } catch (_) {}
-        }
 
-        // 2) Respaldo via youtube_explode_dart stream downloader
-        if (!ok) {
-          yt.StreamInfo? chosenInfo;
-          if (explodeInfos.isNotEmpty) {
-            chosenInfo = explodeInfos.first;
-          } else {
+        Future<bool> tryHttpCandidates(List<_OnlineStreamCandidate> list) async {
+          for (final cand in list.where((c) => !c.isHls)) {
+            ext = cand.sourceLabel.contains('webm') ? 'webm' : 'm4a';
+            finalPath = '${dir.path}/$baseName.$ext';
+            partFile = File('$finalPath.part');
+            final got = await _downloadUrlWithProgress(cand, partFile!, (p) {
+              if (mounted) {
+                _setDownloadProgress(track.path, p);
+              }
+            });
+            if (got) return true;
             try {
-              final manifest = await _ytClient.videos.streamsClient
-                  .getManifest(vid)
-                  .timeout(const Duration(seconds: 20));
-              final audios = manifest.audioOnly.toList()
-                ..sort((a, b) => b.bitrate.compareTo(a.bitrate));
-              final mp4s = audios
-                  .where((s) => s.container.name.toLowerCase() == 'mp4')
-                  .toList();
-              chosenInfo = mp4s.isNotEmpty
-                  ? mp4s.first
-                  : (audios.isNotEmpty ? audios.first : null);
+              if (await partFile!.exists()) await partFile!.delete();
             } catch (_) {}
           }
+          return false;
+        }
 
-          if (chosenInfo != null) {
+        // 1) Intentar descarga rapida por bloques Range con candidatos no-HLS
+        ok = await tryHttpCandidates(candidates);
+
+        // Si fallo y habia cache previa, forzar resolucion fresca una vez
+        if (!ok && _streamCandidatesCache.containsKey(vid)) {
+          _streamCandidatesCache.remove(vid);
+          candidates = await _resolveOnlineCandidates(
+            track,
+            explodeFallbackOut: explodeInfos,
+          ).timeout(const Duration(seconds: 25), onTimeout: () => <_OnlineStreamCandidate>[]);
+          ok = await tryHttpCandidates(candidates);
+        }
+
+        // 2) Respaldo completo con youtube_explode_dart (probando hasta 3 formatos: MP4, audio, muxed)
+        if (!ok) {
+          if (explodeInfos.isEmpty) {
+            final freshInfos = await _fetchExplodeAudioInfos(vid);
+            explodeInfos.addAll(freshInfos);
+          }
+
+          for (final chosenInfo in explodeInfos.take(3)) {
             final container = chosenInfo.container.name.toLowerCase();
             ext = container == 'mp4' ? 'm4a' : (container == 'webm' ? 'webm' : 'mp4');
             finalPath = '${dir.path}/$baseName.$ext';
             partFile = File('$finalPath.part');
             IOSink? sink;
             try {
-              sink = partFile.openWrite();
+              sink = partFile!.openWrite();
               final total = chosenInfo.size.totalBytes;
               int received = 0;
               int lastEmitMs = 0;
               final stream = _ytClient.videos.streamsClient.get(chosenInfo);
-              await for (final chunk in stream.timeout(const Duration(seconds: 15))) {
+              await for (final chunk in stream.timeout(const Duration(seconds: 18))) {
                 sink.add(chunk);
                 received += chunk.length;
                 final now = DateTime.now().millisecondsSinceEpoch;
-                if (total > 0 && now - lastEmitMs > 120 && mounted) {
+                if (total > 0 && now - lastEmitMs > 180 && mounted) {
                   lastEmitMs = now;
-                  setState(() => _downloadingProgress[track.path] = (received / total).clamp(0.02, 0.98));
+                  _setDownloadProgress(track.path, (received / total).clamp(0.02, 0.98));
                 }
               }
               await sink.flush();
               await sink.close();
               sink = null;
-              ok = received > 4096;
+              if (received > 4096) {
+                ok = true;
+                break;
+              }
             } catch (_) {
               try {
                 await sink?.close();
               } catch (_) {}
             }
+            try {
+              if (await partFile!.exists()) await partFile!.delete();
+            } catch (_) {}
           }
         }
 
-        if (!ok || partFile == null || !await partFile.exists()) {
-          throw Exception('No se pudo descargar el audio');
+        if (!ok || partFile == null || !await partFile!.exists()) {
+          throw Exception(_lastOnlineDetail ?? 'Sin fuente de descarga');
         }
 
         final destFile = File(finalPath);
         if (await destFile.exists()) {
           await destFile.delete();
         }
-        await partFile.rename(finalPath);
+        await partFile!.rename(finalPath);
         partFile = null;
       }
 
-      // Guardar portada permanente e incrustar portada + artista + titulo dentro del archivo .m4a
+      // Guardar portada permanente e incrustar portada + artista + titulo en segundo plano (Isolate)
       final savedCover = await _savePermanentCoverForOnline(track, vid);
       if (ext.toLowerCase() == 'm4a' || ext.toLowerCase() == 'mp4') {
-        await Mp4TagEmbedder.embedTags(
-          filePath: finalPath,
-          title: titleClean,
-          artist: artistClean,
-          coverPath: savedCover,
-        );
+        try {
+          await Isolate.run(
+            () => Mp4TagEmbedder.embedTags(
+              filePath: finalPath,
+              title: titleClean,
+              artist: artistClean,
+              coverPath: savedCover,
+            ),
+          );
+        } catch (_) {}
       }
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       final folderName = parentFolderName(finalPath);
@@ -3378,33 +3534,37 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         durationMs: track.durationMs,
       );
 
-      setState(() {
-        _downloadingProgress.remove(track.path);
-        _downloadedOnlineIds[vid] = finalPath;
-        _trackOverrides[finalPath] = {
-          'title': localTrack.title,
-          'artist': localTrack.artist,
-          'coverPath': savedCover ?? '',
-        };
-        if (_customLyrics.containsKey(track.path)) {
-          _customLyrics[finalPath] = _customLyrics[track.path]!;
-        }
-        _allTracks.removeWhere((t) => t.path == finalPath);
-        _allTracks.insert(0, localTrack);
-      });
+      _setDownloadProgress(track.path, null);
+      if (mounted) {
+        setState(() {
+          _downloadedOnlineIds[vid] = finalPath;
+          _trackOverrides[finalPath] = {
+            'title': localTrack.title,
+            'artist': localTrack.artist,
+            'coverPath': savedCover ?? '',
+          };
+          if (_customLyrics.containsKey(track.path)) {
+            _customLyrics[finalPath] = _customLyrics[track.path]!;
+          }
+          _allTracks.removeWhere((t) => t.path == finalPath);
+          _allTracks.insert(0, localTrack);
+        });
+      }
 
       await _savePrefs();
       unawaited(_saveCachedLibrary(_allTracks));
-      _showSnack('Descargada: ${localTrack.title} (${localTrack.artist})');
-    } catch (_) {
+      _showSnack('Descargada en $folderName: ${localTrack.title}');
+    } catch (e) {
       try {
-        if (partFile != null && await partFile.exists()) {
-          await partFile.delete();
+        if (partFile != null && await partFile!.exists()) {
+          await partFile!.delete();
         }
       } catch (_) {}
+      _setDownloadProgress(track.path, null);
       if (mounted) {
-        setState(() => _downloadingProgress.remove(track.path));
-        _showSnack('No se pudo descargar esta canción. Intenta de nuevo.');
+        final msg = e.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+        final brief = msg.length > 48 ? msg.substring(0, 48) : msg;
+        _showSnack('No se pudo descargar ($brief)');
       }
     }
   }
@@ -3587,6 +3747,11 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
 
   Future<List<MediaTrack>> _walkMediaDirectories() async {
     final roots = <String>[];
+    if (_extDownloadsDir.isNotEmpty &&
+        Directory(_extDownloadsDir).existsSync() &&
+        !roots.contains(_extDownloadsDir)) {
+      roots.add(_extDownloadsDir);
+    }
     if (_docsDir.isNotEmpty) {
       final appDl = '$_docsDir/downloads';
       if (Directory(appDl).existsSync() && !roots.contains(appDl)) {
@@ -3852,7 +4017,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         _currentTrack = track;
         _loadingOnlineTrack = track.isOnline;
         _isPlaying = !track.isOnline;
-        _draggingSeekSec = null;
+        _draggingSeekNotifier.value = null;
         _lastScrolledLyricIdx = -1;
       });
     }
@@ -4377,7 +4542,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
             return ClipRRect(
               borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
               child: BackdropFilter(
-                filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+                filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
                 child: Container(
                   height: MediaQuery.of(ctx).size.height * 0.68,
                   decoration: BoxDecoration(
@@ -4567,7 +4732,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
             return ClipRRect(
               borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
               child: BackdropFilter(
-                filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+                filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
                 child: Container(
                   padding: const EdgeInsets.fromLTRB(20, 12, 20, 26),
                   decoration: BoxDecoration(
@@ -4798,7 +4963,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
               child: ClipRRect(
                 borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
                 child: BackdropFilter(
-                  filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+                  filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
                   child: Container(
                     padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
                     decoration: BoxDecoration(
@@ -5076,7 +5241,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       builder: (ctx) => ClipRRect(
         borderRadius: const BorderRadius.vertical(top: Radius.circular(26)),
         child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+          filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
           child: Container(
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 20),
             decoration: BoxDecoration(
@@ -5416,7 +5581,14 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     Widget labelContent;
     if (coverFile != null && coverFile.existsSync()) {
       labelContent = ClipOval(
-        child: Image.file(coverFile, width: labelSize, height: labelSize, fit: BoxFit.cover),
+        child: Image.file(
+          coverFile,
+          width: labelSize,
+          height: labelSize,
+          fit: BoxFit.cover,
+          cacheWidth: 320,
+          gaplessPlayback: true,
+        ),
       );
     } else if (track?.remoteArtUrl != null && track!.remoteArtUrl!.isNotEmpty) {
       labelContent = ClipOval(
@@ -5425,6 +5597,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           width: labelSize,
           height: labelSize,
           fit: BoxFit.cover,
+          cacheWidth: 320,
+          gaplessPlayback: true,
           errorBuilder: (_, __, ___) => Icon(Icons.headphones_rounded, color: Colors.white, size: labelSize * 0.45),
         ),
       );
@@ -5570,6 +5744,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           width: width,
           height: h,
           fit: BoxFit.cover,
+          cacheWidth: 720,
+          gaplessPlayback: true,
         ),
       );
     } else if (track?.remoteArtUrl != null && track!.remoteArtUrl!.isNotEmpty) {
@@ -5580,6 +5756,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           width: width,
           height: h,
           fit: BoxFit.cover,
+          cacheWidth: 720,
+          gaplessPlayback: true,
           errorBuilder: (_, __, ___) => Container(
             width: width,
             height: h,
@@ -5833,11 +6011,20 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   @override
   Widget build(BuildContext context) {
     final safeBottom = MediaQuery.of(context).padding.bottom;
+    final Widget? playerSheet = _currentTrack == null
+        ? null
+        : RepaintBoundary(
+            child: Material(
+              color: _bg,
+              child: _currentTrack!.isVideo
+                  ? _buildVideoPlayerSheet()
+                  : _buildMusicPlayerSheet(),
+            ),
+          );
 
-    return AnimatedBuilder(
-      animation: _sheetController,
-      builder: (context, _) {
-        final sheetOpen = _sheetController.value > 0.01;
+    return ValueListenableBuilder<bool>(
+      valueListenable: _sheetOpenNotifier,
+      builder: (context, sheetOpen, child) {
         return PopScope(
           canPop: !sheetOpen && !_videoFullscreen,
           onPopInvokedWithResult: (didPop, _) {
@@ -5851,44 +6038,65 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
               }
             }
           },
-          child: Scaffold(
-            backgroundColor: _bg,
-            body: Stack(
-              children: [
-                SafeArea(
-                  bottom: false,
-                  child: _buildActiveTabBody(),
-                ),
-
-                Positioned(
-                  left: 14,
-                  right: 14,
-                  bottom: safeBottom + 12,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (_currentTrack != null) _buildMiniPlayerGlass(),
-                      if (_currentTrack != null) const SizedBox(height: 10),
-                      _buildLiquidGlassBottomNav(),
-                    ],
-                  ),
-                ),
-
-                if (_currentTrack != null && _sheetController.value > 0.0)
-                  FractionalTranslation(
-                    translation: Offset(0, 1.0 - _sheetController.value),
-                    child: Material(
-                      color: _bg,
-                      child: _currentTrack!.isVideo
-                          ? _buildVideoPlayerSheet()
-                          : _buildMusicPlayerSheet(),
-                    ),
-                  ),
-              ],
-            ),
-          ),
+          child: child!,
         );
       },
+      child: Scaffold(
+        backgroundColor: _bg,
+        body: Stack(
+          children: [
+            // Ocultar el fondo y sus BackdropFilters cuando el reproductor ocupa el 100% de la pantalla
+            ValueListenableBuilder<bool>(
+              valueListenable: _sheetFullNotifier,
+              builder: (context, fullyCovered, bgChild) {
+                return Offstage(
+                  offstage: fullyCovered && _currentTrack != null,
+                  child: TickerMode(
+                    enabled: !(fullyCovered && _currentTrack != null),
+                    child: bgChild!,
+                  ),
+                );
+              },
+              child: Stack(
+                children: [
+                  SafeArea(
+                    bottom: false,
+                    child: _buildActiveTabBody(),
+                  ),
+                  Positioned(
+                    left: 14,
+                    right: 14,
+                    bottom: safeBottom + 12,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_currentTrack != null) _buildMiniPlayerGlass(),
+                        if (_currentTrack != null) const SizedBox(height: 10),
+                        _buildLiquidGlassBottomNav(),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            // Animacion pura por GPU del reproductor sin reconstruir nada en cada frame
+            if (playerSheet != null)
+              AnimatedBuilder(
+                animation: _sheetController,
+                child: playerSheet,
+                builder: (context, cachedSheet) {
+                  final v = _sheetController.value;
+                  if (v <= 0.001) return const SizedBox.shrink();
+                  return FractionalTranslation(
+                    translation: Offset(0, 1.0 - v),
+                    child: cachedSheet,
+                  );
+                },
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -6165,6 +6373,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                     : ListView.builder(
                         itemCount: _onlineResults.length,
                         itemExtent: 68,
+                        cacheExtent: 340,
+                        addAutomaticKeepAlives: false,
                         padding: EdgeInsets.only(bottom: _bottomScrollClearance),
                         itemBuilder: (_, i) {
                           final t = _onlineResults[i];
@@ -6195,6 +6405,9 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                                                 width: 46,
                                                 height: 46,
                                                 fit: BoxFit.cover,
+                                                cacheWidth: 120,
+                                                gaplessPlayback: true,
+                                                filterQuality: FilterQuality.low,
                                                 errorBuilder: (_, __, ___) => Container(
                                                   width: 46,
                                                   height: 46,
@@ -6234,9 +6447,10 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                                           ],
                                         ),
                                       ),
-                                      Builder(
-                                        builder: (_) {
-                                          final dlProg = _downloadingProgress[t.path];
+                                      ValueListenableBuilder<Map<String, double>>(
+                                        valueListenable: _downloadingProgressNotifier,
+                                        builder: (_, progMap, __) {
+                                          final dlProg = progMap[t.path];
                                           final isDone = _isOnlineTrackDownloaded(t);
                                           if (dlProg != null) {
                                             return SizedBox(
@@ -6590,6 +6804,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                 : ListView.builder(
                     itemCount: tracks.length,
                     itemExtent: 64,
+                    cacheExtent: 320,
+                    addAutomaticKeepAlives: false,
                     padding: EdgeInsets.only(bottom: _bottomScrollClearance),
                     itemBuilder: (_, i) {
                       final t = tracks[i];
@@ -6597,7 +6813,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                       final isFav = _favorites.contains(t.path);
                       final isTopView = !isVideo && filter == 'Top';
                       final playCnt = _trackPlayCounts[t.path] ?? 0;
-                      final hasThumb = !isVideo && t.coverPath != null && File(t.coverPath!).existsSync();
+                      final hasThumb = !isVideo && t.coverPath != null && t.coverPath!.isNotEmpty;
 
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 6),
@@ -6634,6 +6850,15 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                                             width: 42,
                                             height: 42,
                                             fit: BoxFit.cover,
+                                            cacheWidth: 120,
+                                            gaplessPlayback: true,
+                                            filterQuality: FilterQuality.low,
+                                            errorBuilder: (_, __, ___) => Container(
+                                              width: 42,
+                                              height: 42,
+                                              color: _surfaceAlt,
+                                              child: Icon(Icons.music_note_rounded, size: 21, color: _subtext),
+                                            ),
                                           ),
                                         )
                                       : (!isVideo && t.remoteArtUrl != null && t.remoteArtUrl!.isNotEmpty)
@@ -6644,6 +6869,9 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                                                 width: 42,
                                                 height: 42,
                                                 fit: BoxFit.cover,
+                                                cacheWidth: 120,
+                                                gaplessPlayback: true,
+                                                filterQuality: FilterQuality.low,
                                                 errorBuilder: (_, __, ___) => Container(
                                                   width: 42,
                                                   height: 42,
@@ -7341,7 +7569,14 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     if (coverFile != null && coverFile.existsSync()) {
       thumb = ClipRRect(
         borderRadius: BorderRadius.circular(12),
-        child: Image.file(coverFile, width: 42, height: 42, fit: BoxFit.cover),
+        child: Image.file(
+          coverFile,
+          width: 42,
+          height: 42,
+          fit: BoxFit.cover,
+          cacheWidth: 120,
+          gaplessPlayback: true,
+        ),
       );
     } else if (!track.isVideo && track.remoteArtUrl != null && track.remoteArtUrl!.isNotEmpty) {
       thumb = ClipRRect(
@@ -7351,6 +7586,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           width: 42,
           height: 42,
           fit: BoxFit.cover,
+          cacheWidth: 120,
+          gaplessPlayback: true,
           errorBuilder: (_, __, ___) => Container(
             width: 42,
             height: 42,
@@ -7376,21 +7613,22 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       );
     }
 
-    return Container(
+    return RepaintBoundary(
+      child: Container(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(22),
         boxShadow: [
           BoxShadow(
             color: withA(Colors.black, dark ? 0.42 : 0.12),
-            blurRadius: 22,
-            offset: const Offset(0, 8),
+            blurRadius: 18,
+            offset: const Offset(0, 6),
           ),
         ],
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(22),
         child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+          filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
           child: Material(
             color: Colors.transparent,
             child: InkWell(
@@ -7493,6 +7731,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           ),
         ),
       ),
+      ),
     );
   }
 
@@ -7508,27 +7747,28 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       (4, Icons.tune_rounded, 'Ajustes'),
     ];
 
-    return Container(
+    return RepaintBoundary(
+      child: Container(
       height: 68,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(34),
         boxShadow: [
           BoxShadow(
-            color: withA(Colors.black, dark ? 0.50 : 0.14),
-            blurRadius: 28,
-            offset: const Offset(0, 12),
+            color: withA(Colors.black, dark ? 0.45 : 0.12),
+            blurRadius: 20,
+            offset: const Offset(0, 8),
           ),
           BoxShadow(
-            color: withA(_accent, dark ? 0.16 : 0.10),
-            blurRadius: 20,
-            offset: const Offset(0, 4),
+            color: withA(_accent, dark ? 0.14 : 0.08),
+            blurRadius: 14,
+            offset: const Offset(0, 3),
           ),
         ],
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(34),
         child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 26, sigmaY: 26),
+          filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
           child: Container(
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(34),
@@ -7662,6 +7902,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           ),
         ),
       ),
+      ),
     );
   }
 
@@ -7682,7 +7923,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
             return ClipRRect(
               borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
               child: BackdropFilter(
-                filter: ui.ImageFilter.blur(sigmaX: 26, sigmaY: 26),
+                filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
                 child: Container(
                   constraints: BoxConstraints(
                     maxHeight: MediaQuery.of(ctx).size.height * 0.80,
@@ -7923,11 +8164,20 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     final coverFile = (track.coverPath != null) ? File(track.coverPath!) : null;
     Widget? coverBg;
     if (coverFile != null && coverFile.existsSync()) {
-      coverBg = Image.file(coverFile, fit: BoxFit.cover);
+      coverBg = Image.file(
+        coverFile,
+        fit: BoxFit.cover,
+        cacheWidth: 64,
+        gaplessPlayback: true,
+        filterQuality: FilterQuality.low,
+      );
     } else if (track.remoteArtUrl != null && track.remoteArtUrl!.isNotEmpty) {
       coverBg = Image.network(
         track.remoteArtUrl!,
         fit: BoxFit.cover,
+        cacheWidth: 64,
+        gaplessPlayback: true,
+        filterQuality: FilterQuality.low,
         errorBuilder: (_, __, ___) => const SizedBox.shrink(),
       );
     }
@@ -7935,44 +8185,46 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     final topColor = blendSolid(acc, dark ? const Color(0xFF0A0A0F) : const Color(0xFFF2F2F7), dark ? 0.52 : 0.28);
     final midColor = blendSolid(acc, dark ? const Color(0xFF0A0A0F) : const Color(0xFFF2F2F7), dark ? 0.22 : 0.12);
 
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        AnimatedContainer(
-          duration: const Duration(milliseconds: 480),
-          curve: Curves.easeOutCubic,
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              stops: const [0.0, 0.56, 1.0],
-              colors: [topColor, midColor, _bg],
+    return RepaintBoundary(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 360),
+            curve: Curves.easeOutCubic,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                stops: const [0.0, 0.56, 1.0],
+                colors: [topColor, midColor, _bg],
+              ),
             ),
           ),
-        ),
-        if (coverBg != null)
-          Opacity(
-            opacity: dark ? 0.24 : 0.14,
-            child: ImageFiltered(
-              imageFilter: ui.ImageFilter.blur(sigmaX: 46, sigmaY: 46),
-              child: coverBg,
+          if (coverBg != null)
+            Opacity(
+              opacity: dark ? 0.24 : 0.14,
+              child: ImageFiltered(
+                imageFilter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                child: coverBg,
+              ),
+            ),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                stops: const [0.0, 0.58, 1.0],
+                colors: [
+                  withA(topColor, dark ? 0.42 : 0.55),
+                  withA(midColor, dark ? 0.68 : 0.78),
+                  withA(_bg, dark ? 0.96 : 0.96),
+                ],
+              ),
             ),
           ),
-        Container(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              stops: const [0.0, 0.58, 1.0],
-              colors: [
-                withA(topColor, dark ? 0.42 : 0.55),
-                withA(midColor, dark ? 0.68 : 0.78),
-                withA(_bg, dark ? 0.96 : 0.96),
-              ],
-            ),
-          ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -8152,62 +8404,68 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
 
               const SizedBox(height: 14),
 
-              // Barra de progreso con tiempo transcurrido y tiempo restante (-3:36)
+              // Barra de progreso con tiempo transcurrido y tiempo restante (-3:36) sin reconstruir la pantalla al arrastrar
               StreamBuilder<Duration>(
                 stream: _audioHandler.unifiedPositionStream,
                 builder: (context, posSnap) {
                   final dur = _audioPlayer.duration ?? Duration.zero;
                   final pos = posSnap.data ?? Duration.zero;
                   final maxSec = max(1.0, dur.inMilliseconds / 1000.0);
-                  final curSec = (_draggingSeekSec ?? (pos.inMilliseconds / 1000.0)).clamp(0.0, maxSec);
-                  final curDur = Duration(milliseconds: (curSec * 1000).round());
-                  final remDur = dur > curDur ? dur - curDur : Duration.zero;
 
-                  return Column(
-                    children: [
-                      SliderTheme(
-                        data: SliderTheme.of(context).copyWith(
-                          trackHeight: 4.0,
-                          thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6.5),
-                          overlayShape: const RoundSliderOverlayShape(overlayRadius: 15),
-                          activeTrackColor: acc,
-                          inactiveTrackColor: dark ? withA(Colors.white, 0.18) : _border,
-                          thumbColor: Colors.white,
-                          overlayColor: withA(acc, 0.24),
-                        ),
-                        child: Slider(
-                          min: 0.0,
-                          max: maxSec,
-                          value: curSec,
-                          onChanged: (v) => setState(() => _draggingSeekSec = v),
-                          onChangeEnd: (v) async {
-                            await _audioHandler.seek(Duration(milliseconds: (v * 1000).round()));
-                            if (mounted) setState(() => _draggingSeekSec = null);
-                          },
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 4),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              formatTime(curDur),
-                              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: _subtext),
+                  return ValueListenableBuilder<double?>(
+                    valueListenable: _draggingSeekNotifier,
+                    builder: (context, dragVal, _) {
+                      final curSec = (dragVal ?? (pos.inMilliseconds / 1000.0)).clamp(0.0, maxSec);
+                      final curDur = Duration(milliseconds: (curSec * 1000).round());
+                      final remDur = dur > curDur ? dur - curDur : Duration.zero;
+
+                      return Column(
+                        children: [
+                          SliderTheme(
+                            data: SliderTheme.of(context).copyWith(
+                              trackHeight: 4.0,
+                              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6.5),
+                              overlayShape: const RoundSliderOverlayShape(overlayRadius: 15),
+                              activeTrackColor: acc,
+                              inactiveTrackColor: dark ? withA(Colors.white, 0.18) : _border,
+                              thumbColor: Colors.white,
+                              overlayColor: withA(acc, 0.24),
                             ),
-                            GestureDetector(
-                              onTap: () => setState(() => _showRemainingTime = !_showRemainingTime),
-                              child: Text(
-                                _showRemainingTime && dur > Duration.zero
-                                    ? '-${formatTime(remDur)}'
-                                    : formatTime(dur),
-                                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: _subtext),
-                              ),
+                            child: Slider(
+                              min: 0.0,
+                              max: maxSec,
+                              value: curSec,
+                              onChanged: (v) => _draggingSeekNotifier.value = v,
+                              onChangeEnd: (v) async {
+                                await _audioHandler.seek(Duration(milliseconds: (v * 1000).round()));
+                                _draggingSeekNotifier.value = null;
+                              },
                             ),
-                          ],
-                        ),
-                      ),
-                    ],
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text(
+                                  formatTime(curDur),
+                                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: _subtext),
+                                ),
+                                GestureDetector(
+                                  onTap: () => setState(() => _showRemainingTime = !_showRemainingTime),
+                                  child: Text(
+                                    _showRemainingTime && dur > Duration.zero
+                                        ? '-${formatTime(remDur)}'
+                                        : formatTime(dur),
+                                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: _subtext),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      );
+                    },
                   );
                 },
               ),
@@ -8602,33 +8860,37 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                   final dur = _audioPlayer.duration ?? Duration.zero;
                   final pos = posSnap.data ?? Duration.zero;
                   final maxSec = max(1.0, dur.inMilliseconds / 1000.0);
-                  final curSec = (_draggingSeekSec ?? (pos.inMilliseconds / 1000.0)).clamp(0.0, maxSec);
-                  final curDur = Duration(milliseconds: (curSec * 1000).round());
-                  final remDur = dur > curDur ? dur - curDur : Duration.zero;
 
-                  return Column(
-                    children: [
-                      SliderTheme(
-                        data: SliderTheme.of(context).copyWith(
-                          trackHeight: 3.5,
-                          thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-                          overlayShape: const RoundSliderOverlayShape(overlayRadius: 13),
-                          activeTrackColor: Colors.white,
-                          inactiveTrackColor: withA(Colors.white, 0.28),
-                          thumbColor: Colors.white,
-                          overlayColor: withA(Colors.white, 0.22),
-                        ),
-                        child: Slider(
-                          min: 0.0,
-                          max: maxSec,
-                          value: curSec,
-                          onChanged: (v) => setState(() => _draggingSeekSec = v),
-                          onChangeEnd: (v) async {
-                            await _audioHandler.seek(Duration(milliseconds: (v * 1000).round()));
-                            if (mounted) setState(() => _draggingSeekSec = null);
-                          },
-                        ),
-                      ),
+                  return ValueListenableBuilder<double?>(
+                    valueListenable: _draggingSeekNotifier,
+                    builder: (context, dragVal, _) {
+                      final curSec = (dragVal ?? (pos.inMilliseconds / 1000.0)).clamp(0.0, maxSec);
+                      final curDur = Duration(milliseconds: (curSec * 1000).round());
+                      final remDur = dur > curDur ? dur - curDur : Duration.zero;
+
+                      return Column(
+                        children: [
+                          SliderTheme(
+                            data: SliderTheme.of(context).copyWith(
+                              trackHeight: 3.5,
+                              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                              overlayShape: const RoundSliderOverlayShape(overlayRadius: 13),
+                              activeTrackColor: Colors.white,
+                              inactiveTrackColor: withA(Colors.white, 0.28),
+                              thumbColor: Colors.white,
+                              overlayColor: withA(Colors.white, 0.22),
+                            ),
+                            child: Slider(
+                              min: 0.0,
+                              max: maxSec,
+                              value: curSec,
+                              onChanged: (v) => _draggingSeekNotifier.value = v,
+                              onChangeEnd: (v) async {
+                                await _audioHandler.seek(Duration(milliseconds: (v * 1000).round()));
+                                _draggingSeekNotifier.value = null;
+                              },
+                            ),
+                          ),
                       Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 4),
                         child: Row(
@@ -8670,7 +8932,9 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                           ),
                         ),
                       ),
-                    ],
+                        ],
+                      );
+                    },
                   );
                 },
               ),
