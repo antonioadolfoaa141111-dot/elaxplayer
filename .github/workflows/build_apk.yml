@@ -39,7 +39,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/google/fonts/main/ofl/poppins/Poppins-SemiBold.ttf -o assets/fonts/Poppins-SemiBold.ttf
           curl -fsSL https://raw.githubusercontent.com/google/fonts/main/ofl/poppins/Poppins-Bold.ttf -o assets/fonts/Poppins-Bold.ttf
 
-      - name: Generar estructura Android, volumen nativo y recursos de notificacion
+      - name: Generar estructura Android, volumen, Bluetooth, compartir y recursos
         run: |
           cp pubspec.yaml pubspec.yaml.bak
           cp lib/main.dart lib/main.dart.bak
@@ -48,8 +48,41 @@ jobs:
           mv lib/main.dart.bak lib/main.dart
           cp android_manifest.xml android/app/src/main/AndroidManifest.xml
 
-          # Usar MainActivity (que hereda AudioServiceActivity) para controlar el volumen real del sistema
+          # Usar MainActivity (que hereda AudioServiceActivity) para volumen, Bluetooth y compartir nativo
           sed -i 's/com.ryanheise.audioservice.AudioServiceActivity/.MainActivity/g' android/app/src/main/AndroidManifest.xml
+
+          # Inyectar FileProvider para compartir archivos de audio/video con cualquier app (WhatsApp, Bluetooth, etc.)
+          mkdir -p android/app/src/main/res/xml
+          cat << 'EOF' > android/app/src/main/res/xml/relax_file_paths.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths xmlns:android="http://schemas.android.com/apk/res/android">
+              <external-path name="external_files" path="." />
+              <files-path name="internal_files" path="." />
+              <cache-path name="cache_files" path="." />
+              <root-path name="root_files" path="." />
+          </paths>
+          EOF
+
+          python3 - << 'PYEOF'
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              txt = f.read()
+          if "relaxfileprovider" not in txt:
+              provider_xml = '''
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="${applicationId}.relaxfileprovider"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/relax_file_paths" />
+                  </provider>
+              '''
+              txt = txt.replace("</application>", provider_xml + "\n    </application>", 1)
+              with open(manifest_path, "w", encoding="utf-8") as f:
+                  f.write(txt)
+          PYEOF
 
           MAIN_ACT=$(find android/app/src/main/kotlin -name "MainActivity.kt" | head -n 1 || true)
           if [ -n "$MAIN_ACT" ]; then
@@ -58,24 +91,80 @@ jobs:
           $PKG_LINE
 
           import android.content.Context
+          import android.content.Intent
           import android.database.ContentObserver
+          import android.media.AudioDeviceCallback
+          import android.media.AudioDeviceInfo
           import android.media.AudioManager
+          import android.os.Build
           import android.os.Handler
           import android.os.Looper
           import android.provider.Settings
+          import androidx.core.content.FileProvider
           import com.ryanheise.audioservice.AudioServiceActivity
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
+          import java.io.File
           import kotlin.math.roundToInt
 
           class MainActivity : AudioServiceActivity() {
               private var volumeObserver: ContentObserver? = null
+              private var audioDeviceCallback: AudioDeviceCallback? = null
               private var volumeChannel: MethodChannel? = null
               private var lastReportedVol: Int = -1
+              private var audioMgr: AudioManager? = null
+
+              private fun detectAudioOutput(am: AudioManager): Map<String, Any> {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                      // 1) Priorizar cualquier dispositivo Bluetooth conectado (audifonos, parlante, TV, etc.)
+                      for (dev in outputs) {
+                          val t = dev.type
+                          val isBt = t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                              t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                              (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && t == AudioDeviceInfo.TYPE_HEARING_AID) ||
+                              (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (t == AudioDeviceInfo.TYPE_BLE_HEADSET || t == AudioDeviceInfo.TYPE_BLE_SPEAKER)) ||
+                              (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && t == AudioDeviceInfo.TYPE_BLE_BROADCAST)
+                          if (isBt) {
+                              val rawName = dev.productName?.toString()?.trim() ?: ""
+                              val cleanName = if (rawName.isNotEmpty() && !rawName.equals(Build.MODEL, ignoreCase = true)) {
+                                  rawName
+                              } else {
+                                  "Bluetooth"
+                              }
+                              return mapOf(
+                                  "isBluetooth" to true,
+                                  "name" to cleanName,
+                                  "kind" to "bluetooth"
+                              )
+                          }
+                      }
+                      // 2) Audifonos con cable o USB
+                      for (dev in outputs) {
+                          val t = dev.type
+                          if (t == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                              t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                              (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && t == AudioDeviceInfo.TYPE_USB_HEADSET)
+                          ) {
+                              return mapOf(
+                                  "isBluetooth" to false,
+                                  "name" to "Audífonos",
+                                  "kind" to "wired"
+                              )
+                          }
+                      }
+                  }
+                  return mapOf(
+                      "isBluetooth" to false,
+                      "name" to "",
+                      "kind" to "speaker"
+                  )
+              }
 
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
                   val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                  audioMgr = audioManager
                   val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.relaxplayer/volume")
                   volumeChannel = channel
 
@@ -97,6 +186,62 @@ jobs:
                               lastReportedVol = target
                               audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
                               result.success(target.toDouble() / maxVol.toDouble())
+                          }
+                          "getAudioOutput" -> {
+                              result.success(detectAudioOutput(audioManager))
+                          }
+                          "openBluetoothSettings" -> {
+                              try {
+                                  val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+                                  intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                  startActivity(intent)
+                                  result.success(true)
+                              } catch (_: Exception) {
+                                  result.success(false)
+                              }
+                          }
+                          "shareFile" -> {
+                              try {
+                                  val path = call.argument<String>("path") ?: ""
+                                  val title = call.argument<String>("title") ?: "Compartir canción"
+                                  val mime = call.argument<String>("mime") ?: "audio/*"
+                                  val file = File(path)
+                                  if (!file.exists()) {
+                                      result.error("NOT_FOUND", "Archivo no encontrado", null)
+                                  } else {
+                                      val authority = packageName + ".relaxfileprovider"
+                                      val uri = FileProvider.getUriForFile(this, authority, file)
+                                      val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                          type = mime
+                                          putExtra(Intent.EXTRA_STREAM, uri)
+                                          putExtra(Intent.EXTRA_SUBJECT, title)
+                                          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                      }
+                                      val chooser = Intent.createChooser(shareIntent, title)
+                                      chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                      startActivity(chooser)
+                                      result.success(true)
+                                  }
+                              } catch (e: Exception) {
+                                  result.error("SHARE_ERR", e.message ?: "Error al compartir", null)
+                              }
+                          }
+                          "shareText" -> {
+                              try {
+                                  val text = call.argument<String>("text") ?: ""
+                                  val title = call.argument<String>("title") ?: "Compartir canción"
+                                  val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                      type = "text/plain"
+                                      putExtra(Intent.EXTRA_TEXT, text)
+                                      putExtra(Intent.EXTRA_SUBJECT, title)
+                                  }
+                                  val chooser = Intent.createChooser(shareIntent, title)
+                                  chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                  startActivity(chooser)
+                                  result.success(true)
+                              } catch (e: Exception) {
+                                  result.error("SHARE_ERR", e.message ?: "Error al compartir", null)
+                              }
                           }
                           else -> result.notImplemented()
                       }
@@ -120,6 +265,24 @@ jobs:
                   }
                   volumeObserver = observer
                   contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, observer)
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      audioDeviceCallback?.let {
+                          try {
+                              audioManager.unregisterAudioDeviceCallback(it)
+                          } catch (_: Exception) {}
+                      }
+                      val devCb = object : AudioDeviceCallback() {
+                          override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                              volumeChannel?.invokeMethod("audioOutputChanged", detectAudioOutput(audioManager))
+                          }
+                          override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                              volumeChannel?.invokeMethod("audioOutputChanged", detectAudioOutput(audioManager))
+                          }
+                      }
+                      audioDeviceCallback = devCb
+                      audioManager.registerAudioDeviceCallback(devCb, handler)
+                  }
               }
 
               override fun onDestroy() {
@@ -129,6 +292,14 @@ jobs:
                       } catch (_: Exception) {}
                   }
                   volumeObserver = null
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      audioDeviceCallback?.let { cb ->
+                          try {
+                              audioMgr?.unregisterAudioDeviceCallback(cb)
+                          } catch (_: Exception) {}
+                      }
+                  }
+                  audioDeviceCallback = null
                   super.onDestroy()
               }
           }
