@@ -321,11 +321,27 @@ class RelaxAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
     audioPipeline: Platform.isAndroid
         ? AudioPipeline(androidAudioEffects: [_loudA, _eqA])
         : null,
+    audioLoadConfiguration: AudioLoadConfiguration(
+      androidLoadControl: AndroidLoadControl(
+        minBufferDuration: const Duration(seconds: 10),
+        maxBufferDuration: const Duration(seconds: 30),
+        bufferForPlaybackDuration: const Duration(milliseconds: 600),
+        bufferForPlaybackAfterRebufferDuration: const Duration(milliseconds: 1200),
+      ),
+    ),
   );
   late final AudioPlayer _playerB = AudioPlayer(
     audioPipeline: Platform.isAndroid
         ? AudioPipeline(androidAudioEffects: [_loudB, _eqB])
         : null,
+    audioLoadConfiguration: AudioLoadConfiguration(
+      androidLoadControl: AndroidLoadControl(
+        minBufferDuration: const Duration(seconds: 10),
+        maxBufferDuration: const Duration(seconds: 30),
+        bufferForPlaybackDuration: const Duration(milliseconds: 600),
+        bufferForPlaybackAfterRebufferDuration: const Duration(milliseconds: 1200),
+      ),
+    ),
   );
 
   bool _usingA = true;
@@ -541,15 +557,17 @@ class RelaxAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
         Object? lastErr;
         for (final cand in onlineStreams) {
           try {
-            try {
-              await target.stop().timeout(const Duration(seconds: 2));
-            } catch (_) {}
+            if (target.processingState != ProcessingState.idle) {
+              try {
+                await target.stop().timeout(const Duration(seconds: 1));
+              } catch (_) {}
+            }
             return await target
                 .setUrl(
                   cand.url,
                   headers: cand.headers.isEmpty ? null : cand.headers,
                 )
-                .timeout(const Duration(seconds: 7));
+                .timeout(const Duration(seconds: 6));
           } catch (e) {
             lastErr = e;
             try {
@@ -1575,6 +1593,7 @@ class RelaxPlayerApp extends StatefulWidget {
 class _RelaxPlayerAppState extends State<RelaxPlayerApp> {
   bool _darkMode = true;
   String _accentName = 'Morado';
+  Color? _dynamicAccent;
 
   @override
   void initState() {
@@ -1598,9 +1617,15 @@ class _RelaxPlayerAppState extends State<RelaxPlayerApp> {
     });
   }
 
+  void _updateDynamicAccent(Color? color) {
+    if (_dynamicAccent == color) return;
+    setState(() => _dynamicAccent = color);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final accent = kAccentThemes[_accentName] ?? const Color(0xFF9B5DE5);
+    final baseAccent = kAccentThemes[_accentName] ?? const Color(0xFF9B5DE5);
+    final accent = _dynamicAccent ?? baseAccent;
     final brightness = _darkMode ? Brightness.dark : Brightness.light;
     final bg = _darkMode ? const Color(0xFF0B0B0F) : const Color(0xFFF4F4F8);
 
@@ -1616,6 +1641,8 @@ class _RelaxPlayerAppState extends State<RelaxPlayerApp> {
     return MaterialApp(
       title: 'relaxPlayer',
       debugShowCheckedModeBanner: false,
+      themeAnimationDuration: const Duration(milliseconds: 420),
+      themeAnimationCurve: Curves.easeOutCubic,
       theme: ThemeData(
         useMaterial3: true,
         brightness: brightness,
@@ -1631,6 +1658,7 @@ class _RelaxPlayerAppState extends State<RelaxPlayerApp> {
         darkMode: _darkMode,
         accentName: _accentName,
         onThemeChanged: _updateTheme,
+        onDynamicAccentChanged: _updateDynamicAccent,
       ),
     );
   }
@@ -1640,12 +1668,14 @@ class RelaxHomeScreen extends StatefulWidget {
   final bool darkMode;
   final String accentName;
   final void Function({bool? darkMode, String? accentName}) onThemeChanged;
+  final void Function(Color? color) onDynamicAccentChanged;
 
   const RelaxHomeScreen({
     super.key,
     required this.darkMode,
     required this.accentName,
     required this.onThemeChanged,
+    required this.onDynamicAccentChanged,
   });
 
   @override
@@ -1667,6 +1697,11 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   // Dispositivo Bluetooth / salida de audio actual
   AudioOutputInfo _audioOutput = const AudioOutputInfo();
   yt.YoutubeExplode _ytClient = yt.YoutubeExplode();
+  final HttpClient _sharedHttpClient = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 5)
+    ..idleTimeout = const Duration(seconds: 30)
+    ..maxConnectionsPerHost = 6;
+  int _prewarmGen = 0;
   final TextEditingController _musicSearchCtrl = TextEditingController();
   final TextEditingController _onlineSearchCtrl = TextEditingController();
   final TextEditingController _videoSearchCtrl = TextEditingController();
@@ -1802,8 +1837,9 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   Color get _text => widget.darkMode ? const Color(0xFFF6F6F9) : const Color(0xFF111118);
   Color get _subtext => widget.darkMode ? const Color(0xFF9E9EAA) : const Color(0xFF5D5D6B);
   Color get _border => widget.darkMode ? const Color(0xFF282836) : const Color(0xFFDCDCE6);
-  Color get _accent => kAccentThemes[widget.accentName] ?? const Color(0xFF9B5DE5);
-  Color get _playerAccent => (_chameleonMode && _dynamicAccent != null) ? _dynamicAccent! : _accent;
+  Color get _baseAccent => kAccentThemes[widget.accentName] ?? const Color(0xFF9B5DE5);
+  Color get _accent => (_chameleonMode && _dynamicAccent != null) ? _dynamicAccent! : _baseAccent;
+  Color get _playerAccent => _accent;
 
   double get _bottomScrollClearance {
     final safeBottom = MediaQuery.of(context).padding.bottom;
@@ -2257,6 +2293,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     _audioHandler.onPreloadNext = null;
     _audioHandler.onHeadphonesDisconnected = null;
     _ytClient.close();
+    _sharedHttpClient.close(force: true);
     _videoController?.dispose();
     _sheetController.removeListener(_onSheetAnimTick);
     _sheetController.dispose();
@@ -2302,23 +2339,30 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     }
   }
 
+  void _setDynamicAccent(Color? color) {
+    final target = _chameleonMode ? color : null;
+    if (_dynamicAccent == target) return;
+    if (mounted) {
+      setState(() => _dynamicAccent = target);
+    } else {
+      _dynamicAccent = target;
+    }
+    widget.onDynamicAccentChanged(target);
+  }
+
   Future<void> _refreshDynamicColorFor(MediaTrack track) async {
     if (!_chameleonMode || track.isVideo) {
-      if (mounted && _dynamicAccent != null) {
-        setState(() => _dynamicAccent = null);
-      }
+      _setDynamicAccent(null);
       return;
     }
     final cp = track.coverPath;
     if (cp == null || !File(cp).existsSync()) {
-      if (mounted && _dynamicAccent != null) {
-        setState(() => _dynamicAccent = null);
-      }
+      _setDynamicAccent(null);
       return;
     }
     final extracted = await CoverColorExtractor.extractDominant(cp);
     if (mounted && _currentTrack?.path == track.path) {
-      setState(() => _dynamicAccent = extracted);
+      _setDynamicAccent(extracted);
     }
   }
 
@@ -2638,13 +2682,11 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     Map<String, dynamic>? extraContext,
     String? visitorData,
     List<String>? diag,
+    Duration timeout = const Duration(seconds: 6),
   }) async {
-    HttpClient? client;
     try {
-      client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 6);
       final uri = Uri.parse('https://www.youtube.com/youtubei/v1/player?prettyPrint=false');
-      final req = await client.postUrl(uri).timeout(const Duration(seconds: 6));
+      final req = await _sharedHttpClient.postUrl(uri).timeout(timeout);
       req.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
       req.headers.set(HttpHeaders.userAgentHeader, userAgent);
       req.headers.set('X-YouTube-Client-Name', clientIdHeader);
@@ -2677,12 +2719,13 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       });
       req.add(utf8.encode(body));
 
-      final resp = await req.close().timeout(const Duration(seconds: 7));
+      final resp = await req.close().timeout(timeout);
       if (resp.statusCode != 200) {
+        try { await resp.drain<void>(); } catch (_) {}
         diag?.add('$clientName:HTTP${resp.statusCode}');
         return [];
       }
-      final raw = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 7));
+      final raw = await resp.transform(utf8.decoder).join().timeout(timeout);
       final data = jsonDecode(raw);
       if (data is! Map<String, dynamic>) return [];
 
@@ -2798,8 +2841,6 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     } catch (_) {
       diag?.add('$clientName:err');
       return [];
-    } finally {
-      client?.close(force: true);
     }
   }
 
@@ -3158,6 +3199,127 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     return 5; // HLS siempre al final como ultimo recurso directo
   }
 
+  Future<List<_OnlineStreamCandidate>> _resolveFastStreamForPlay(
+    MediaTrack track, {
+    bool forceFresh = false,
+  }) async {
+    final vid = track.onlineVideoId;
+    if (vid == null || vid.isEmpty) return [];
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!forceFresh) {
+      final cached = _streamCandidatesCache[vid];
+      final exp = _streamUrlExpMs[vid] ?? 0;
+      if (cached != null && cached.isNotEmpty && now < exp) {
+        return cached;
+      }
+    }
+
+    // Carrera instantanea entre ANDROID_VR e IOS (gana el primero que responda en ~250-450ms,
+    // sin esperar espejos muertos ni hacer sondeos dobles antes de darle la URL a ExoPlayer)
+    final completer = Completer<List<_OnlineStreamCandidate>>();
+    int remaining = 2;
+    final collected = <_OnlineStreamCandidate>[];
+
+    void handleResult(List<_OnlineStreamCandidate> list) {
+      if (list.isNotEmpty) {
+        collected.addAll(list);
+        collected.sort((a, b) => _candidatePriority(a).compareTo(_candidatePriority(b)));
+        final snapshot = List<_OnlineStreamCandidate>.from(collected);
+        _streamCandidatesCache[vid] = snapshot;
+        _streamUrlExpMs[vid] = DateTime.now().millisecondsSinceEpoch + (45 * 60 * 1000);
+        if (!completer.isCompleted) {
+          completer.complete(snapshot);
+        }
+      }
+      remaining--;
+      if (remaining == 0 && !completer.isCompleted) {
+        completer.complete(List<_OnlineStreamCandidate>.from(collected));
+      }
+    }
+
+    unawaited(
+      _fetchInnertubeStreams(
+        videoId: vid,
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.60.19',
+        clientIdHeader: '28',
+        userAgent:
+            'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+        extraClientFields: const {
+          'androidSdkVersion': 32,
+          'osName': 'Android',
+          'osVersion': '12L',
+          'deviceMake': 'Oculus',
+          'deviceModel': 'Quest 3',
+        },
+        timeout: const Duration(seconds: 4),
+      ).then(handleResult, onError: (_) => handleResult(const [])),
+    );
+
+    unawaited(
+      _fetchInnertubeStreams(
+        videoId: vid,
+        clientName: 'IOS',
+        clientVersion: '20.10.4',
+        clientIdHeader: '5',
+        userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+        extraClientFields: const {
+          'deviceMake': 'Apple',
+          'deviceModel': 'iPhone16,2',
+          'osName': 'iPhone',
+          'osVersion': '18.3.2.22D82',
+        },
+        timeout: const Duration(seconds: 4),
+      ).then(handleResult, onError: (_) => handleResult(const [])),
+    );
+
+    try {
+      return await completer.future.timeout(
+        const Duration(milliseconds: 4200),
+        onTimeout: () => List<_OnlineStreamCandidate>.from(collected),
+      );
+    } catch (_) {
+      return List<_OnlineStreamCandidate>.from(collected);
+    }
+  }
+
+  Future<void> _prewarmOnlineSearchResults(List<MediaTrack> items) async {
+    final gen = ++_prewarmGen;
+    final top = items.take(3).toList();
+    for (final t in top) {
+      if (!mounted || gen != _prewarmGen) return;
+      final vid = t.onlineVideoId;
+      if (vid == null || vid.isEmpty) continue;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final cached = _streamCandidatesCache[vid];
+      final exp = _streamUrlExpMs[vid] ?? 0;
+      if (cached != null && cached.isNotEmpty && now < exp) continue;
+      try {
+        final list = await _fetchInnertubeStreams(
+          videoId: vid,
+          clientName: 'ANDROID_VR',
+          clientVersion: '1.60.19',
+          clientIdHeader: '28',
+          userAgent:
+              'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+          extraClientFields: const {
+            'androidSdkVersion': 32,
+            'osName': 'Android',
+            'osVersion': '12L',
+            'deviceMake': 'Oculus',
+            'deviceModel': 'Quest 3',
+          },
+          timeout: const Duration(seconds: 4),
+        );
+        if (list.isNotEmpty && gen == _prewarmGen) {
+          list.sort((a, b) => _candidatePriority(a).compareTo(_candidatePriority(b)));
+          _streamCandidatesCache[vid] = list;
+          _streamUrlExpMs[vid] = DateTime.now().millisecondsSinceEpoch + (45 * 60 * 1000);
+        }
+      } catch (_) {}
+    }
+  }
+
   Future<List<_OnlineStreamCandidate>> _resolveOnlineCandidates(
     MediaTrack track, {
     List<yt.StreamInfo>? explodeFallbackOut,
@@ -3378,7 +3540,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     if (curIdx < 0) return;
     final nextTrack = _activeAudioQueue[(curIdx + 1) % _activeAudioQueue.length];
     if (nextTrack.isOnline) {
-      unawaited(_resolveOnlineCandidates(nextTrack));
+      unawaited(_resolveFastStreamForPlay(nextTrack));
       unawaited(_downloadRemoteThumb(nextTrack));
     }
   }
@@ -3438,6 +3600,9 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           _onlineError = 'No encontré resultados para "$q".';
         }
       });
+      if (items.isNotEmpty) {
+        unawaited(_prewarmOnlineSearchResults(items));
+      }
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -4426,8 +4591,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         setState(() {
           _isPlaying = false;
           _currentTrack = null;
-          _dynamicAccent = null;
         });
+        _setDynamicAccent(null);
         _syncVinylAnimation();
         if (_sheetController.value > 0.01) {
           _closePlayerSheet();
@@ -4771,10 +4936,10 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       setState(() {
         _currentTrack = track;
         _isPlaying = true;
-        _dynamicAccent = null;
         _showLyricsPanel = false;
         _videoControlsVisible = true;
       });
+      _setDynamicAccent(null);
       _syncVinylAnimation();
       if (openSheet) _openPlayerSheet();
 
@@ -4863,17 +5028,27 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       List<_OnlineStreamCandidate>? onlineStreams;
       final explodeInfos = <yt.StreamInfo>[];
 
+      bool usedFastTrack = false;
       if (track.isOnline) {
         final vid = track.onlineVideoId ?? '';
         cachedLocalFile = _findCachedOnlineAudioFile(vid);
         if (cachedLocalFile == null) {
-          onlineStreams = await _resolveOnlineCandidates(
-            track,
-            explodeFallbackOut: explodeInfos,
-          ).timeout(const Duration(seconds: 32), onTimeout: () => <_OnlineStreamCandidate>[]);
+          // Via rapida (~0ms si ya esta pre-cargada, o ~300ms en carrera ANDROID_VR vs IOS)
+          onlineStreams = await _resolveFastStreamForPlay(track);
           if (reqToken != _playRequestToken) return;
-          if (onlineStreams.isEmpty) {
-            throw Exception(_lastOnlineDetail ?? 'Sin enlace de audio disponible');
+          if (onlineStreams.isNotEmpty) {
+            usedFastTrack = true;
+          } else {
+            // Solo si la via rapida no devolvio nada, usar busqueda completa con espejos y explode
+            onlineStreams = await _resolveOnlineCandidates(
+              track,
+              explodeFallbackOut: explodeInfos,
+              forceFresh: true,
+            ).timeout(const Duration(seconds: 22), onTimeout: () => <_OnlineStreamCandidate>[]);
+            if (reqToken != _playRequestToken) return;
+            if (onlineStreams.isEmpty) {
+              throw Exception(_lastOnlineDetail ?? 'Sin enlace de audio disponible');
+            }
           }
         }
       }
@@ -4900,6 +5075,47 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           if (reqToken != _playRequestToken) return;
           final vid = track.onlineVideoId ?? '';
           _streamCandidatesCache.remove(vid);
+
+          // Si venia de la via rapida, intentar primero la lista completa verificada (HLS/TV/espejos)
+          if (usedFastTrack) {
+            final fullStreams = await _resolveOnlineCandidates(
+              track,
+              explodeFallbackOut: explodeInfos,
+              forceFresh: true,
+            ).timeout(const Duration(seconds: 18), onTimeout: () => <_OnlineStreamCandidate>[]);
+            if (reqToken != _playRequestToken) return;
+            if (fullStreams.isNotEmpty) {
+              onlineStreams = fullStreams;
+              try {
+                await _audioHandler.playMediaTrack(
+                  path: track.path,
+                  onlineStreams: fullStreams,
+                  title: track.title,
+                  artist: track.artist,
+                  album: track.folder,
+                  artUri: art,
+                  queueItems: mediaQueue,
+                  queueIndex: curIdx,
+                  volume: _effectivePlayerGain,
+                  speed: _speed,
+                  repeatOne: _repeat,
+                  useCrossfade: useCrossfade,
+                );
+                // Exito con ruta completa
+                if (mounted && reqToken == _playRequestToken) {
+                  setState(() {
+                    _loadingOnlineTrack = false;
+                    _isPlaying = true;
+                    _lastOnlineDetail = null;
+                  });
+                  _syncVinylAnimation();
+                }
+                unawaited(_applySavedEqualizer());
+                return;
+              } catch (_) {}
+            }
+          }
+
           String? fallbackFile;
 
           // Plan B1: descargar en cache local con HttpClient el candidato no-HLS que ya respondio bien
@@ -5753,10 +5969,157 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
 
   // --- Editor rapido de titulo, artista y portada (con galeria) ---
 
+  static const Set<String> _genericArtistNames = {
+    'dispositivo',
+    'music',
+    'música',
+    'musica',
+    'download',
+    'downloads',
+    'descargas',
+    'snaptube',
+    'whatsapp audio',
+    'audio',
+    'relaxplayer',
+    'en línea',
+    'en linea',
+    'desconocido',
+    'unknown',
+    'recordings',
+    'podcasts',
+    'movies',
+  };
+
+  Future<List<String>> _searchAutoCoverUrls(String rawTitle, String rawArtist) async {
+    final cleanTitle = _cleanTitleForLyrics(rawTitle);
+    final rawArtistTrim = rawArtist.trim();
+    final cleanArtist = _genericArtistNames.contains(rawArtistTrim.toLowerCase())
+        ? ''
+        : rawArtistTrim;
+
+    final queries = <String>[];
+    if (cleanArtist.isNotEmpty &&
+        cleanTitle.isNotEmpty &&
+        !cleanTitle.toLowerCase().contains(cleanArtist.toLowerCase())) {
+      queries.add('$cleanArtist $cleanTitle');
+    }
+    if (cleanTitle.isNotEmpty && !queries.contains(cleanTitle)) {
+      queries.add(cleanTitle);
+    }
+    if (queries.isEmpty && rawTitle.trim().isNotEmpty) {
+      queries.add(rawTitle.trim());
+    }
+    if (queries.isEmpty) return [];
+
+    final urls = <String>[];
+
+    // 1) Buscar portadas cuadradas oficiales HD (600x600) en iTunes Search API (gratis y rapidisimo)
+    for (final q in queries) {
+      try {
+        final uri = Uri.https('itunes.apple.com', '/search', {
+          'term': q,
+          'media': 'music',
+          'entity': 'song',
+          'limit': '8',
+        });
+        final req = await _sharedHttpClient.getUrl(uri).timeout(const Duration(seconds: 6));
+        req.headers.set(HttpHeaders.userAgentHeader, 'relaxPlayer/2.5 (Android)');
+        req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+        final resp = await req.close().timeout(const Duration(seconds: 6));
+        if (resp.statusCode == 200) {
+          final body = await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 6));
+          final decoded = jsonDecode(body);
+          if (decoded is Map<String, dynamic>) {
+            final results = decoded['results'];
+            if (results is List) {
+              for (final item in results) {
+                if (item is! Map<String, dynamic>) continue;
+                final art = (item['artworkUrl100']?.toString() ??
+                        item['artworkUrl60']?.toString() ??
+                        '')
+                    .trim();
+                if (art.startsWith('http')) {
+                  final hd = art
+                      .replaceAll('100x100bb', '600x600bb')
+                      .replaceAll('60x60bb', '600x600bb')
+                      .replaceAll('100x100', '600x600');
+                  if (!urls.contains(hd)) urls.add(hd);
+                }
+              }
+            }
+          }
+        } else {
+          try { await resp.drain<void>(); } catch (_) {}
+        }
+      } catch (_) {}
+      if (urls.length >= 4) break;
+    }
+
+    // 2) Respaldo con portadas de YouTube si iTunes encontro menos de 2 (remixes, temas underground, etc.)
+    if (urls.length < 2) {
+      try {
+        final searchList = await _ytClient.search
+            .search(queries.first)
+            .timeout(const Duration(seconds: 8));
+        for (final v in searchList) {
+          final thumb = v.thumbnails.highResUrl.isNotEmpty
+              ? v.thumbnails.highResUrl
+              : v.thumbnails.mediumResUrl;
+          if (thumb.startsWith('http') && !urls.contains(thumb)) {
+            urls.add(thumb);
+          }
+          if (urls.length >= 6) break;
+        }
+      } catch (_) {}
+    }
+
+    return urls;
+  }
+
+  Future<String?> _downloadCoverUrlToCustomFile(String url, String trackPath) async {
+    if (_docsDir.isEmpty || url.isEmpty) return null;
+    try {
+      final req = await _sharedHttpClient
+          .getUrl(Uri.parse(url))
+          .timeout(const Duration(seconds: 7));
+      req.headers.set(HttpHeaders.userAgentHeader, 'relaxPlayer/2.5 (Android)');
+      final resp = await req.close().timeout(const Duration(seconds: 8));
+      if (resp.statusCode != 200) {
+        try { await resp.drain<void>(); } catch (_) {}
+        return null;
+      }
+      final bb = BytesBuilder(copy: false);
+      await for (final chunk in resp.timeout(const Duration(seconds: 8))) {
+        bb.add(chunk);
+        if (bb.length > 4 * 1024 * 1024) break;
+      }
+      final bytes = bb.toBytes();
+      if (bytes.length < 512) return null;
+
+      final coversDir = Directory('$_docsDir/custom_covers');
+      if (!await coversDir.exists()) {
+        await coversDir.create(recursive: true);
+      }
+      final hash = trackPath.hashCode.abs();
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final dest = File('${coversDir.path}/cov_${hash}_$ts.jpg');
+      await dest.writeAsBytes(bytes, flush: true);
+      CoverColorExtractor.invalidate(dest.path);
+      return dest.path;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> _showEditTrackSheet(MediaTrack track) async {
     final titleCtrl = TextEditingController(text: track.title);
     final artistCtrl = TextEditingController(text: track.artist);
     String? tempCover = track.coverPath;
+    bool searchingCover = false;
+    List<String> foundCoverUrls = [];
+    int foundCoverIdx = 0;
+    String lastCoverQueryKey = '';
+    String? coverStatusMsg;
 
     await showModalBottomSheet<void>(
       context: context,
@@ -5768,6 +6131,75 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
             final bottomInset = MediaQuery.of(ctx).viewInsets.bottom;
             final acc = _playerAccent;
             final hasCustomCover = tempCover != null && File(tempCover!).existsSync();
+
+            Future<void> runAutoCoverSearch() async {
+              if (searchingCover) return;
+              final qTitle = titleCtrl.text.trim().isNotEmpty ? titleCtrl.text.trim() : track.title;
+              final qArtist = artistCtrl.text.trim();
+              final queryKey = '${qTitle.toLowerCase()}|${qArtist.toLowerCase()}';
+
+              setSheetState(() {
+                searchingCover = true;
+                coverStatusMsg = 'Buscando portada...';
+              });
+
+              try {
+                if (queryKey != lastCoverQueryKey || foundCoverUrls.isEmpty) {
+                  final urls = await _searchAutoCoverUrls(qTitle, qArtist);
+                  foundCoverUrls = urls;
+                  foundCoverIdx = 0;
+                  lastCoverQueryKey = queryKey;
+                } else if (foundCoverUrls.length > 1) {
+                  foundCoverIdx = (foundCoverIdx + 1) % foundCoverUrls.length;
+                }
+
+                if (foundCoverUrls.isEmpty) {
+                  if (ctx.mounted) {
+                    setSheetState(() {
+                      searchingCover = false;
+                      coverStatusMsg = 'No encontré portada. Prueba ajustar el título.';
+                    });
+                  }
+                  return;
+                }
+
+                String? downloadedPath;
+                int usedIdx = foundCoverIdx;
+                for (int tries = 0; tries < min(3, foundCoverUrls.length); tries++) {
+                  final idx = (foundCoverIdx + tries) % foundCoverUrls.length;
+                  final saved = await _downloadCoverUrlToCustomFile(foundCoverUrls[idx], track.path);
+                  if (saved != null) {
+                    downloadedPath = saved;
+                    usedIdx = idx;
+                    break;
+                  }
+                }
+
+                if (!ctx.mounted) return;
+                if (downloadedPath != null) {
+                  foundCoverIdx = usedIdx;
+                  setSheetState(() {
+                    tempCover = downloadedPath;
+                    searchingCover = false;
+                    coverStatusMsg = foundCoverUrls.length > 1
+                        ? 'Portada ${usedIdx + 1}/${foundCoverUrls.length} · toca otra vez para cambiar'
+                        : 'Portada encontrada';
+                  });
+                } else {
+                  setSheetState(() {
+                    searchingCover = false;
+                    coverStatusMsg = 'Sin conexión para bajar la portada ahora.';
+                  });
+                }
+              } catch (_) {
+                if (ctx.mounted) {
+                  setSheetState(() {
+                    searchingCover = false;
+                    coverStatusMsg = 'No se pudo buscar portada ahora.';
+                  });
+                }
+              }
+            }
 
             return Padding(
               padding: EdgeInsets.only(bottom: bottomInset),
@@ -5800,57 +6232,137 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                           Text('Editar canción', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: _text)),
                           const SizedBox(height: 14),
 
-                          // Vista previa de portada + boton cambiar foto
+                          // Vista previa de portada + buscador automatico + galeria
                           Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
                             children: [
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(16),
-                                child: hasCustomCover
-                                    ? Image.file(File(tempCover!), width: 76, height: 76, fit: BoxFit.cover)
-                                    : Container(
-                                        width: 76,
-                                        height: 76,
-                                        color: _surfaceAlt,
-                                        child: Icon(Icons.music_note_rounded, color: acc, size: 32),
+                              Stack(
+                                alignment: Alignment.center,
+                                children: [
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(16),
+                                    child: hasCustomCover
+                                        ? Image.file(
+                                            File(tempCover!),
+                                            width: 82,
+                                            height: 82,
+                                            fit: BoxFit.cover,
+                                            gaplessPlayback: true,
+                                          )
+                                        : Container(
+                                            width: 82,
+                                            height: 82,
+                                            color: _surfaceAlt,
+                                            child: Icon(Icons.music_note_rounded, color: acc, size: 34),
+                                          ),
+                                  ),
+                                  if (searchingCover)
+                                    Container(
+                                      width: 82,
+                                      height: 82,
+                                      decoration: BoxDecoration(
+                                        color: withA(Colors.black, 0.52),
+                                        borderRadius: BorderRadius.circular(16),
                                       ),
+                                      child: const Center(
+                                        child: SizedBox(
+                                          width: 24,
+                                          height: 24,
+                                          child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white),
+                                        ),
+                                      ),
+                                    ),
+                                ],
                               ),
                               const SizedBox(width: 14),
                               Expanded(
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    FilledButton.icon(
-                                      style: FilledButton.styleFrom(backgroundColor: acc),
-                                      onPressed: () async {
-                                        try {
-                                          final picked = await ImagePicker().pickImage(
-                                            source: ImageSource.gallery,
-                                            maxWidth: 900,
-                                            maxHeight: 900,
-                                            imageQuality: 88,
-                                          );
-                                          if (picked != null) {
-                                            final coversDir = Directory('$_docsDir/custom_covers');
-                                            if (!await coversDir.exists()) {
-                                              await coversDir.create(recursive: true);
-                                            }
-                                            final hash = track.path.hashCode.abs();
-                                            final ts = DateTime.now().millisecondsSinceEpoch;
-                                            final dest = File('${coversDir.path}/cov_${hash}_$ts.jpg');
-                                            await File(picked.path).copy(dest.path);
-                                            setSheetState(() => tempCover = dest.path);
-                                          }
-                                        } catch (_) {
-                                          _showSnack('No se pudo abrir la galería.');
-                                        }
-                                      },
-                                      icon: const Icon(Icons.photo_library_rounded, size: 17, color: Colors.white),
-                                      label: const Text('Elegir portada', style: TextStyle(color: Colors.white, fontSize: 12)),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 6,
+                                      children: [
+                                        FilledButton.icon(
+                                          style: FilledButton.styleFrom(
+                                            backgroundColor: acc,
+                                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                            visualDensity: VisualDensity.compact,
+                                          ),
+                                          onPressed: searchingCover ? null : runAutoCoverSearch,
+                                          icon: Icon(
+                                            foundCoverUrls.length > 1
+                                                ? Icons.refresh_rounded
+                                                : Icons.auto_awesome_rounded,
+                                            size: 16,
+                                            color: Colors.white,
+                                          ),
+                                          label: Text(
+                                            foundCoverUrls.length > 1 ? 'Otra portada' : 'Buscar portada',
+                                            style: const TextStyle(color: Colors.white, fontSize: 12),
+                                          ),
+                                        ),
+                                        OutlinedButton.icon(
+                                          style: OutlinedButton.styleFrom(
+                                            side: BorderSide(color: withA(acc, 0.55)),
+                                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                            visualDensity: VisualDensity.compact,
+                                          ),
+                                          onPressed: searchingCover
+                                              ? null
+                                              : () async {
+                                                  try {
+                                                    final picked = await ImagePicker().pickImage(
+                                                      source: ImageSource.gallery,
+                                                      maxWidth: 900,
+                                                      maxHeight: 900,
+                                                      imageQuality: 88,
+                                                    );
+                                                    if (picked != null) {
+                                                      final coversDir = Directory('$_docsDir/custom_covers');
+                                                      if (!await coversDir.exists()) {
+                                                        await coversDir.create(recursive: true);
+                                                      }
+                                                      final hash = track.path.hashCode.abs();
+                                                      final ts = DateTime.now().millisecondsSinceEpoch;
+                                                      final dest = File('${coversDir.path}/cov_${hash}_$ts.jpg');
+                                                      await File(picked.path).copy(dest.path);
+                                                      setSheetState(() {
+                                                        tempCover = dest.path;
+                                                        coverStatusMsg = 'Portada elegida de galería';
+                                                      });
+                                                    }
+                                                  } catch (_) {
+                                                    _showSnack('No se pudo abrir la galería.');
+                                                  }
+                                                },
+                                          icon: Icon(Icons.photo_library_rounded, size: 15, color: acc),
+                                          label: Text('Galería', style: TextStyle(color: _text, fontSize: 12)),
+                                        ),
+                                      ],
                                     ),
+                                    if (coverStatusMsg != null) ...[
+                                      const SizedBox(height: 5),
+                                      Text(
+                                        coverStatusMsg!,
+                                        style: TextStyle(fontSize: 11, color: acc, fontWeight: FontWeight.w500),
+                                      ),
+                                    ],
                                     if (hasCustomCover)
-                                      TextButton(
-                                        onPressed: () => setSheetState(() => tempCover = ''),
-                                        child: Text('Quitar portada', style: TextStyle(color: _subtext, fontSize: 11)),
+                                      Align(
+                                        alignment: Alignment.centerLeft,
+                                        child: TextButton(
+                                          style: TextButton.styleFrom(
+                                            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                            minimumSize: Size.zero,
+                                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                          ),
+                                          onPressed: () => setSheetState(() {
+                                            tempCover = '';
+                                            coverStatusMsg = null;
+                                          }),
+                                          child: Text('Quitar portada', style: TextStyle(color: _subtext, fontSize: 11)),
+                                        ),
                                       ),
                                   ],
                                 ),
@@ -5920,6 +6432,23 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                                   });
                                   await _savePrefs();
                                   unawaited(_saveCachedLibrary(_allTracks));
+                                  if (!track.isOnline &&
+                                      (track.ext == 'M4A' || track.ext == 'MP4')) {
+                                    final tPath = track.path;
+                                    final tTitle = track.title;
+                                    final tArtist = track.artist;
+                                    final tCover = track.coverPath;
+                                    unawaited(
+                                      Isolate.run(
+                                        () => Mp4TagEmbedder.embedTags(
+                                          filePath: tPath,
+                                          title: tTitle,
+                                          artist: tArtist,
+                                          coverPath: tCover,
+                                        ),
+                                      ).catchError((_) => false),
+                                    );
+                                  }
                                   if (_currentTrack?.path == track.path) {
                                     final Uri? art = (track.coverPath != null && File(track.coverPath!).existsSync())
                                         ? Uri.file(track.coverPath!)
@@ -8241,17 +8770,17 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text('Colores camaleón', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: _text)),
-                        Text('Adapta el reproductor al color de cada portada', style: TextStyle(fontSize: 11, color: _subtext)),
+                        Text('Adapta toda la app al color de cada portada', style: TextStyle(fontSize: 11, color: _subtext)),
                       ],
                     ),
                   ),
                   Switch(
                     value: _chameleonMode,
                     onChanged: (v) {
-                      setState(() {
-                        _chameleonMode = v;
-                        if (!v) _dynamicAccent = null;
-                      });
+                      setState(() => _chameleonMode = v);
+                      if (!v) {
+                        _setDynamicAccent(null);
+                      }
                       _savePrefs();
                       if (v && _currentTrack != null) {
                         _refreshDynamicColorFor(_currentTrack!);
