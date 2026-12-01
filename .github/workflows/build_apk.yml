@@ -67,8 +67,14 @@ jobs:
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r", encoding="utf-8") as f:
               txt = f.read()
+          changed = False
           if "android.permission.WAKE_LOCK" not in txt:
-              txt = txt.replace("<application", '    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <application', 1)
+              txt = txt.replace(
+                  "<application",
+                  '    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <application',
+                  1,
+              )
+              changed = True
           if "relaxfileprovider" not in txt:
               provider_xml = '''
                   <provider
@@ -82,6 +88,8 @@ jobs:
                   </provider>
               '''
               txt = txt.replace("</application>", provider_xml + "\n    </application>", 1)
+              changed = True
+          if changed:
               with open(manifest_path, "w", encoding="utf-8") as f:
                   f.write(txt)
           PYEOF
@@ -188,7 +196,7 @@ jobs:
                       .followSslRedirects(true)
                       .retryOnConnectionFailure(true)
                       .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-                      .connectionPool(ConnectionPool(6, 2, TimeUnit.MINUTES))
+                      .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
                       .build()
               }
 
@@ -230,6 +238,7 @@ jobs:
                   speedBps: Long,
                   stage: String
               ) {
+                  if (id.startsWith("precache_") || id.startsWith("cache_")) return
                   val payload = mapOf(
                       "id" to id,
                       "progress" to progress.coerceIn(-1.0, 1.0),
@@ -864,14 +873,15 @@ jobs:
                               }
                               val flag = AtomicBoolean(false)
                               cancelFlags[dlId] = flag
-                              acquireDownloadWakeLock()
+                              val holdLock = !dlId.startsWith("precache_") && !dlId.startsWith("cache_")
+                              if (holdLock) acquireDownloadWakeLock()
                               dlExecutor.execute {
                                   val out = try {
                                       runCleanDirectDownload(
                                           dlId, url, headers, destPath, contentLen, stage, flag
                                       )
                                   } finally {
-                                      releaseDownloadWakeLock()
+                                      if (holdLock) releaseDownloadWakeLock()
                                       cancelFlags.remove(dlId)
                                       activeCallsById.remove(dlId)
                                   }
