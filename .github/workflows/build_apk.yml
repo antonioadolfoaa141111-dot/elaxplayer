@@ -67,6 +67,9 @@ jobs:
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r", encoding="utf-8") as f:
               txt = f.read()
+          if "android.permission.WAKE_LOCK" not in txt:
+              txt = txt.replace("<application", '    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <application', 1)
           if "relaxfileprovider" not in txt:
               provider_xml = '''
                   <provider
@@ -102,6 +105,7 @@ jobs:
           import android.os.Environment
           import android.os.Handler
           import android.os.Looper
+          import android.os.PowerManager
           import android.provider.MediaStore
           import android.provider.Settings
           import androidx.core.content.FileProvider
@@ -125,6 +129,7 @@ jobs:
           import java.util.concurrent.ScheduledFuture
           import java.util.concurrent.TimeUnit
           import java.util.concurrent.atomic.AtomicBoolean
+          import java.util.concurrent.atomic.AtomicInteger
           import java.util.concurrent.atomic.AtomicLong
           import java.util.concurrent.atomic.AtomicReference
           import kotlin.math.min
@@ -142,12 +147,44 @@ jobs:
               private val watchdogExecutor = Executors.newScheduledThreadPool(2)
               private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
               private val activeCallsById = ConcurrentHashMap<String, CopyOnWriteArrayList<Call>>()
+              private val activeDownloadsCount = AtomicInteger(0)
+              private var dlWakeLock: PowerManager.WakeLock? = null
+
+              private fun acquireDownloadWakeLock() {
+                  try {
+                      if (activeDownloadsCount.incrementAndGet() == 1) {
+                          val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                          if (pm != null) {
+                              val wl = dlWakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "relaxPlayer:dlLock").apply {
+                                  setReferenceCounted(false)
+                                  dlWakeLock = this
+                              }
+                              if (!wl.isHeld) {
+                                  wl.acquire(10 * 60 * 1000L)
+                              }
+                          }
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              private fun releaseDownloadWakeLock() {
+                  try {
+                      val remaining = activeDownloadsCount.decrementAndGet()
+                      if (remaining <= 0) {
+                          activeDownloadsCount.set(0)
+                          val wl = dlWakeLock
+                          if (wl != null && wl.isHeld) {
+                              wl.release()
+                          }
+                      }
+                  } catch (_: Exception) {}
+              }
 
               private val okHttpDirect: OkHttpClient by lazy {
                   OkHttpClient.Builder()
-                      .connectTimeout(9, TimeUnit.SECONDS)
-                      .readTimeout(10, TimeUnit.SECONDS)
-                      .writeTimeout(10, TimeUnit.SECONDS)
+                      .connectTimeout(12, TimeUnit.SECONDS)
+                      .readTimeout(15, TimeUnit.SECONDS)
+                      .writeTimeout(12, TimeUnit.SECONDS)
                       .followRedirects(true)
                       .followSslRedirects(true)
                       .retryOnConnectionFailure(true)
@@ -158,9 +195,9 @@ jobs:
 
               private val okHttpHls: OkHttpClient by lazy {
                   okHttpDirect.newBuilder()
-                      .connectTimeout(8, TimeUnit.SECONDS)
-                      .readTimeout(10, TimeUnit.SECONDS)
-                      .callTimeout(16, TimeUnit.SECONDS)
+                      .connectTimeout(10, TimeUnit.SECONDS)
+                      .readTimeout(14, TimeUnit.SECONDS)
+                      .callTimeout(25, TimeUnit.SECONDS)
                       .build()
               }
 
@@ -317,9 +354,9 @@ jobs:
                   return out.toByteArray()
               }
 
-              // Descarga continua limpia en 1 sola conexion HTTP/2 (igual que ExoPlayer/Chrome),
-              // con reanudacion open-ended (bytes=offset-) solo si hay un microcorte de red.
-              // Nunca fragmenta YouTube en bloques de 512 KB que disparen bloqueos 403 al 30%.
+              // Descarga continua limpia en 1 sola conexion HTTP/2, con reloj anti-trabas activado
+              // SOLO despues de recibir los primeros bytes (evita falsos cortes al 2%-5% en redes moviles)
+              // y hasta 4 reanudaciones open-ended (bytes=offset-) sin perder lo ya descargado.
               private fun runCleanDirectDownload(
                   id: String,
                   rawUrl: String,
@@ -337,40 +374,48 @@ jobs:
                   var offset = 0L
                   var targetTotal = knownLength
                   var lastErr = "Error de red"
-                  val startedMs = System.currentTimeMillis()
+                  var transferStartMs = 0L
                   var lastEmitMs = 0L
+                  var maxProgressEmitted = 0.0
 
                   fun emitNow(force: Boolean = false) {
                       if (offset <= 0L) return
                       val now = System.currentTimeMillis()
+                      if (transferStartMs == 0L) transferStartMs = now
                       if (!force && now - lastEmitMs < 180L) return
                       lastEmitMs = now
-                      val elapsedSec = ((now - startedMs).coerceAtLeast(300L)) / 1000.0
+                      val elapsedSec = ((now - transferStartMs).coerceAtLeast(300L)) / 1000.0
                       val spd = (offset / elapsedSec).toLong()
-                      val prog = if (targetTotal > 0L) {
+                      val rawProg = if (targetTotal > 0L) {
                           (offset.toDouble() / targetTotal.toDouble()).coerceIn(0.01, 0.96)
                       } else {
-                          (offset.toDouble() / (4.0 * 1024.0 * 1024.0)).coerceIn(0.01, 0.90)
+                          (offset.toDouble() / (3.8 * 1024.0 * 1024.0)).coerceIn(0.01, 0.90)
                       }
-                      emitDownloadProgress(id, prog, offset, targetTotal, spd, stageLabel)
+                      if (rawProg > maxProgressEmitted) {
+                          maxProgressEmitted = rawProg
+                      }
+                      emitDownloadProgress(id, maxProgressEmitted, offset, targetTotal, spd, stageLabel)
                   }
 
                   try {
                       val buf = ByteArray(32768)
                       // Intento 0: GET continuo limpio sin cabecera Range.
-                      // Intento 1 (solo si hubo microcorte de red y avanzo): reanudar con Range: bytes=offset-
-                      for (attempt in 0 until 2) {
+                      // Intentos 1..4: si hubo un microcorte de red, reanudar desde el byte exacto (bytes=offset-)
+                      for (attempt in 0 until 5) {
                           if (cancelFlag.get()) break
                           if (targetTotal > 4096L && offset >= (targetTotal * 98L / 100L)) break
 
+                          val offsetBeforeAttempt = offset
                           val rangeHdr = if (offset > 0L) "bytes=" + offset + "-" else null
                           val request = buildOkRequest(rawUrl, headers, rangeHdr)
                           val call = okHttpDirect.newCall(request)
                           registerCall(id, call)
 
                           val callRef = AtomicReference<Call?>(call)
-                          val lastByteTime = AtomicLong(System.currentTimeMillis())
-                          val windowStartTime = AtomicLong(System.currentTimeMillis())
+                          val dataStarted = AtomicBoolean(false)
+                          val connectStartMs = System.currentTimeMillis()
+                          val lastByteTime = AtomicLong(connectStartMs)
+                          val windowStartTime = AtomicLong(connectStartMs)
                           val windowBytes = AtomicLong(0L)
                           val watchdogReason = AtomicReference<String?>(null)
 
@@ -380,17 +425,25 @@ jobs:
                                   try { callRef.get()?.cancel() } catch (_: Exception) {}
                                   return@scheduleAtFixedRate
                               }
-                              // 7 segundos sin recibir un solo byte => abortar al instante
-                              if (now - lastByteTime.get() > 7000L) {
+                              if (!dataStarted.get()) {
+                                  // Todavia conectando/negociando cabeceras: dar 13s completos sin abortar falsamente
+                                  if (now - connectStartMs > 13000L) {
+                                      watchdogReason.set("Tiempo de espera")
+                                      try { callRef.get()?.cancel() } catch (_: Exception) {}
+                                  }
+                                  return@scheduleAtFixedRate
+                              }
+                              // Ya esta fluyendo el audio: abortar solo si pasa 14s totalmente muerto
+                              if (now - lastByteTime.get() > 14000L) {
                                   watchdogReason.set("Sin respuesta")
                                   try { callRef.get()?.cancel() } catch (_: Exception) {}
                                   return@scheduleAtFixedRate
                               }
-                              // Ventana de velocidad cada 6 segundos: si va a menos de ~10 KB/s, esta frenado
-                              if (now - windowStartTime.get() >= 6000L) {
+                              // Ventana tolerante de 12s: solo cortar si baja a menos de ~1.5 KB/s (18 KB en 12s)
+                              if (now - windowStartTime.get() >= 12000L) {
                                   val wb = windowBytes.getAndSet(0L)
                                   windowStartTime.set(now)
-                                  if (wb < 60000L) {
+                                  if (wb < 18432L) {
                                       watchdogReason.set("Frenado")
                                       try { callRef.get()?.cancel() } catch (_: Exception) {}
                                   }
@@ -414,7 +467,6 @@ jobs:
                                           lastErr = "NoAudio"
                                           hitHardError = true
                                       } else if (offset > 0L && code == 200) {
-                                          // El servidor ignoro el Range de reanudacion
                                           lastErr = "SinReanudacion"
                                           hitHardError = true
                                       } else {
@@ -431,6 +483,12 @@ jobs:
                                           val body = resp.body
                                           if (body != null) {
                                               var checkedHead = (offset > 0L)
+                                              val startReadNow = System.currentTimeMillis()
+                                              lastByteTime.set(startReadNow)
+                                              windowStartTime.set(startReadNow)
+                                              windowBytes.set(0L)
+                                              dataStarted.set(true)
+
                                               FileOutputStream(destFile, offset > 0L).use { fos ->
                                                   body.byteStream().use { inp ->
                                                       while (!cancelFlag.get()) {
@@ -465,7 +523,9 @@ jobs:
                               val wr = watchdogReason.get()
                               if (wr != null) {
                                   lastErr = wr
-                                  hitHardError = true
+                                  if (wr == "Frenado" || wr == "Tiempo de espera") {
+                                      hitHardError = true
+                                  }
                               } else if (!cancelFlag.get()) {
                                   lastErr = e.message ?: "Red"
                               }
@@ -478,7 +538,8 @@ jobs:
                           if (cancelFlag.get() || hitHardError || reachedEof) {
                               break
                           }
-                          if (offset < 32768L) {
+                          // Si este intento no avanzo al menos 16 KB, no insistir en el mismo enlace
+                          if (offset - offsetBeforeAttempt < 16384L) {
                               break
                           }
                           try { Thread.sleep(350L) } catch (_: Exception) {}
@@ -636,11 +697,11 @@ jobs:
                                       val segRange = segments[idx].second
                                       futures.add(pool.submit(Callable<ByteArray?> {
                                           var data: ByteArray? = null
-                                          for (att in 0 until 3) {
+                                          for (att in 0 until 4) {
                                               if (cancelFlag.get()) break
                                               data = fetchBytesOkHttp(id, segUrl, headers, cancelFlag, segRange)
                                               if (data != null && data.isNotEmpty()) break
-                                              try { Thread.sleep(250L) } catch (_: Exception) {}
+                                              try { Thread.sleep(300L) } catch (_: Exception) {}
                                           }
                                           data
                                       }))
@@ -648,7 +709,7 @@ jobs:
 
                                   for (f in futures) {
                                       val segBytes = try {
-                                          f.get(20, TimeUnit.SECONDS)
+                                          f.get(28, TimeUnit.SECONDS)
                                       } catch (_: Exception) {
                                           null
                                       }
@@ -804,12 +865,17 @@ jobs:
                               }
                               val flag = AtomicBoolean(false)
                               cancelFlags[dlId] = flag
+                              acquireDownloadWakeLock()
                               dlExecutor.execute {
-                                  val out = runCleanDirectDownload(
-                                      dlId, url, headers, destPath, contentLen, stage, flag
-                                  )
-                                  cancelFlags.remove(dlId)
-                                  activeCallsById.remove(dlId)
+                                  val out = try {
+                                      runCleanDirectDownload(
+                                          dlId, url, headers, destPath, contentLen, stage, flag
+                                      )
+                                  } finally {
+                                      releaseDownloadWakeLock()
+                                      cancelFlags.remove(dlId)
+                                      activeCallsById.remove(dlId)
+                                  }
                                   mainHandler.post { result.success(out) }
                               }
                           }
@@ -824,10 +890,15 @@ jobs:
                               }
                               val flag = AtomicBoolean(false)
                               cancelFlags[dlId] = flag
+                              acquireDownloadWakeLock()
                               dlExecutor.execute {
-                                  val out = runNativeHlsDownload(dlId, url, headers, destPath, flag)
-                                  cancelFlags.remove(dlId)
-                                  activeCallsById.remove(dlId)
+                                  val out = try {
+                                      runNativeHlsDownload(dlId, url, headers, destPath, flag)
+                                  } finally {
+                                      releaseDownloadWakeLock()
+                                      cancelFlags.remove(dlId)
+                                      activeCallsById.remove(dlId)
+                                  }
                                   mainHandler.post { result.success(out) }
                               }
                           }
@@ -1013,6 +1084,11 @@ jobs:
                       cancelAllCalls(id)
                   }
                   activeCallsById.clear()
+                  try {
+                      val wl = dlWakeLock
+                      if (wl != null && wl.isHeld) wl.release()
+                  } catch (_: Exception) {}
+                  dlWakeLock = null
                   volumeObserver?.let {
                       try {
                           contentResolver.unregisterContentObserver(it)
