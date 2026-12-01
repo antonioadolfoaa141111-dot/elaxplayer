@@ -28,8 +28,8 @@ Future<void> main() async {
       androidNotificationChannelId: 'com.relaxplayer.channel.audio',
       androidNotificationChannelName: 'relaxPlayer',
       androidNotificationIcon: 'drawable/ic_stat_relax',
-      androidNotificationOngoing: false,
-      androidStopForegroundOnPause: false,
+      androidNotificationOngoing: true,
+      androidStopForegroundOnPause: true,
       androidShowNotificationBadge: false,
       androidNotificationClickStartsActivity: true,
     ),
@@ -323,10 +323,10 @@ class RelaxAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
         : null,
     audioLoadConfiguration: AudioLoadConfiguration(
       androidLoadControl: AndroidLoadControl(
-        minBufferDuration: const Duration(seconds: 10),
-        maxBufferDuration: const Duration(seconds: 30),
-        bufferForPlaybackDuration: const Duration(milliseconds: 600),
-        bufferForPlaybackAfterRebufferDuration: const Duration(milliseconds: 1200),
+        minBufferDuration: const Duration(seconds: 8),
+        maxBufferDuration: const Duration(seconds: 25),
+        bufferForPlaybackDuration: const Duration(milliseconds: 350),
+        bufferForPlaybackAfterRebufferDuration: const Duration(milliseconds: 800),
       ),
     ),
   );
@@ -336,10 +336,10 @@ class RelaxAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
         : null,
     audioLoadConfiguration: AudioLoadConfiguration(
       androidLoadControl: AndroidLoadControl(
-        minBufferDuration: const Duration(seconds: 10),
-        maxBufferDuration: const Duration(seconds: 30),
-        bufferForPlaybackDuration: const Duration(milliseconds: 600),
-        bufferForPlaybackAfterRebufferDuration: const Duration(milliseconds: 1200),
+        minBufferDuration: const Duration(seconds: 8),
+        maxBufferDuration: const Duration(seconds: 25),
+        bufferForPlaybackDuration: const Duration(milliseconds: 350),
+        bufferForPlaybackAfterRebufferDuration: const Duration(milliseconds: 800),
       ),
     ),
   );
@@ -1683,7 +1683,7 @@ class RelaxHomeScreen extends StatefulWidget {
 }
 
 class _RelaxHomeScreenState extends State<RelaxHomeScreen>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   AudioPlayer get _audioPlayer => _audioHandler.player;
   VideoPlayerController? _videoController;
 
@@ -1702,6 +1702,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     ..idleTimeout = const Duration(seconds: 30)
     ..maxConnectionsPerHost = 6;
   int _prewarmGen = 0;
+  final Map<String, Future<List<_OnlineStreamCandidate>>> _inFlightFastResolve = {};
+  int _restoredSeekMs = 0;
   final TextEditingController _musicSearchCtrl = TextEditingController();
   final TextEditingController _onlineSearchCtrl = TextEditingController();
   final TextEditingController _videoSearchCtrl = TextEditingController();
@@ -1849,6 +1851,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _sheetController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 260),
@@ -1935,8 +1938,62 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     _bindAudioStreams();
     _startClockTimer();
     await _loadCachedLibrary();
+    await _restorePlaybackSession();
     // Escanear en segundo plano sin bloquear el arranque ni borrar la lista guardada
     unawaited(_scanDeviceMedia(showToast: false));
+  }
+
+  Future<void> _savePlaybackSession() async {
+    try {
+      final track = _currentTrack;
+      if (track == null || track.isVideo) return;
+      final prefs = await SharedPreferences.getInstance();
+      final posMs = _audioPlayer.position.inMilliseconds;
+      await prefs.setString('last_track_json', jsonEncode(track.toJson()));
+      await prefs.setInt('last_position_ms', posMs > 1500 ? posMs : 0);
+      final qPaths = _activeAudioQueue.take(35).map((t) => t.path).toList();
+      await prefs.setStringList('last_queue_paths', qPaths);
+    } catch (_) {}
+  }
+
+  Future<void> _restorePlaybackSession() async {
+    if (_currentTrack != null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('last_track_json');
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return;
+      final restored = MediaTrack.fromJson(decoded);
+      if (restored.path.isEmpty || restored.isVideo) return;
+      if (!restored.isOnline && !File(restored.path).existsSync()) return;
+
+      _applyOverrideToTrack(restored);
+      final posMs = prefs.getInt('last_position_ms') ?? 0;
+      final qPaths = prefs.getStringList('last_queue_paths') ?? [];
+      final byPath = {for (final t in _getCombinedAudioPool()) t.path: t};
+      final q = <MediaTrack>[];
+      for (final p in qPaths) {
+        final found = byPath[p];
+        if (found != null) q.add(found);
+      }
+      if (!q.any((t) => t.path == restored.path)) {
+        q.insert(0, restored);
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _currentTrack = restored;
+        _activeAudioQueue = q;
+        _isPlaying = false;
+        _restoredSeekMs = posMs > 1500 ? posMs : 0;
+      });
+      unawaited(_refreshDynamicColorFor(restored));
+      unawaited(_loadLyricsForTrack(restored));
+      if (restored.isOnline) {
+        unawaited(_resolveFastStreamForPlay(restored));
+      }
+    } catch (_) {}
   }
 
   double get _effectivePlayerGain => SystemVolumeBridge.available ? 1.0 : _volume;
@@ -2267,6 +2324,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           _dailySeconds[dayName] = (_dailySeconds[dayName] ?? 0) + 10;
           _statsAccumSec = 0;
           unawaited(_saveDailyStatsOnly());
+          unawaited(_savePlaybackSession());
         }
       }
       if (_sleepRemainingSec > 0) {
@@ -2280,7 +2338,17 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      unawaited(_savePlaybackSession());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _exitVideoFullscreen(restoreState: false);
     _clockTimer?.cancel();
     _videoHudTimer?.cancel();
@@ -2755,17 +2823,17 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           final url = item['url']?.toString() ?? '';
           final mime = (item['mimeType']?.toString() ?? '').toLowerCase();
           if (url.isEmpty || !mime.startsWith('audio/')) continue;
-          if (mime.contains('mp4')) {
+          // Evitar pistas surround (AC-3/EC-3/DTS) que fallan o tardan el doble en celulares Android
+          if (mime.contains('ec-3') || mime.contains('ac-3') || mime.contains('dts')) continue;
+          if (mime.contains('mp4') && (mime.contains('mp4a') || !mime.contains('codecs='))) {
             mp4Audios.add(item);
-          } else {
+          } else if (mime.contains('webm')) {
             otherAudios.add(item);
           }
         }
       }
 
       int bitrateOf(Map<String, dynamic> m) => (m['bitrate'] as num?)?.toInt() ?? 0;
-      mp4Audios.sort((a, b) => bitrateOf(b).compareTo(bitrateOf(a)));
-      otherAudios.sort((a, b) => bitrateOf(b).compareTo(bitrateOf(a)));
 
       int? lenOf(Map<String, dynamic> m) {
         final rawLen = int.tryParse(m['contentLength']?.toString() ?? '');
@@ -2783,8 +2851,29 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         return qTag.isNotEmpty ? qTag : null;
       }
 
+      // Priorizar itag 140 (128kbps AAC estandar): arranca rapido, pesa ~3MB y soporta portada incrustada
+      int mp4Rank(Map<String, dynamic> m) {
+        final tag = itagOf(m);
+        if (tag == '140') return 0;
+        if (tag == '139') return 1;
+        if (tag == '141') return 2;
+        final br = bitrateOf(m);
+        if (br >= 90000 && br <= 165000) return 1;
+        return 3;
+      }
+
+      mp4Audios.sort((a, b) {
+        final r = mp4Rank(a).compareTo(mp4Rank(b));
+        return r != 0 ? r : bitrateOf(a).compareTo(bitrateOf(b));
+      });
+      otherAudios.sort((a, b) => bitrateOf(a).compareTo(bitrateOf(b)));
+
       final out = <_OnlineStreamCandidate>[];
-      if (mp4Audios.isNotEmpty) {
+      final hlsUrl = streamingData['hlsManifestUrl']?.toString() ?? '';
+
+      // En IOS, los enlaces adaptativos directos suelen pedir PO Token (HTTP 403);
+      // usar directamente HLS de IOS que es estable y nunca sufre freno.
+      if (clientName != 'IOS' && mp4Audios.isNotEmpty) {
         final bestMp4 = mp4Audios.first;
         out.add(_OnlineStreamCandidate(
           url: bestMp4['url'].toString(),
@@ -2795,8 +2884,6 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         ));
       }
 
-      // Colocar HLS enseguida para que NUNCA quede recortado (es la fuente mas estable en iOS)
-      final hlsUrl = streamingData['hlsManifestUrl']?.toString() ?? '';
       if (hlsUrl.isNotEmpty) {
         out.add(_OnlineStreamCandidate(
           url: hlsUrl,
@@ -2806,14 +2893,16 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         ));
       }
 
-      for (final m in otherAudios.take(1)) {
-        out.add(_OnlineStreamCandidate(
-          url: m['url'].toString(),
-          headers: baseHeaders,
-          sourceLabel: '$clientName-webm',
-          contentLength: lenOf(m),
-          itag: itagOf(m),
-        ));
+      if (clientName != 'IOS') {
+        for (final m in otherAudios.take(1)) {
+          out.add(_OnlineStreamCandidate(
+            url: m['url'].toString(),
+            headers: baseHeaders,
+            sourceLabel: '$clientName-webm',
+            contentLength: lenOf(m),
+            itag: itagOf(m),
+          ));
+        }
       }
 
       final formats = streamingData['formats'];
@@ -2990,16 +3079,18 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       }
     }
 
-    final results = await Future.wait([
-      for (final h in pipedHosts) queryPiped(h),
-      for (final h in invidiousHosts) queryInvidious(h),
-      for (final h in cobaltHosts) queryCobalt(h),
-    ]);
-
     final combined = <_OnlineStreamCandidate>[];
-    for (final list in results) {
-      combined.addAll(list);
-    }
+    final futures = <Future<void>>[
+      for (final h in pipedHosts)
+        queryPiped(h).then((list) => combined.addAll(list), onError: (_) {}),
+      for (final h in invidiousHosts)
+        queryInvidious(h).then((list) => combined.addAll(list), onError: (_) {}),
+      for (final h in cobaltHosts)
+        queryCobalt(h).then((list) => combined.addAll(list), onError: (_) {}),
+    ];
+    try {
+      await Future.wait(futures).timeout(const Duration(milliseconds: 3500));
+    } catch (_) {}
     if (combined.isEmpty) {
       diag.add('mirrors:0');
     }
@@ -3212,90 +3303,57 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       if (cached != null && cached.isNotEmpty && now < exp) {
         return cached;
       }
+      final existing = _inFlightFastResolve[vid];
+      if (existing != null) {
+        return existing;
+      }
     }
 
-    // Carrera instantanea entre ANDROID_VR e IOS (gana el primero que responda en ~250-450ms,
-    // sin esperar espejos muertos ni hacer sondeos dobles antes de darle la URL a ExoPlayer)
-    final completer = Completer<List<_OnlineStreamCandidate>>();
-    int remaining = 2;
-    final collected = <_OnlineStreamCandidate>[];
+    Future<List<_OnlineStreamCandidate>> runRace() async {
+      final completer = Completer<List<_OnlineStreamCandidate>>();
+      int remaining = 2;
+      final collected = <_OnlineStreamCandidate>[];
+      Timer? iosGraceTimer;
 
-    void handleResult(List<_OnlineStreamCandidate> list) {
-      if (list.isNotEmpty) {
-        collected.addAll(list);
-        collected.sort((a, b) => _candidatePriority(a).compareTo(_candidatePriority(b)));
-        final snapshot = List<_OnlineStreamCandidate>.from(collected);
-        _streamCandidatesCache[vid] = snapshot;
-        _streamUrlExpMs[vid] = DateTime.now().millisecondsSinceEpoch + (45 * 60 * 1000);
-        if (!completer.isCompleted) {
-          completer.complete(snapshot);
+      void finishNow() {
+        iosGraceTimer?.cancel();
+        iosGraceTimer = null;
+        if (collected.isNotEmpty) {
+          collected.sort((a, b) => _candidatePriority(a).compareTo(_candidatePriority(b)));
+          final snapshot = List<_OnlineStreamCandidate>.from(collected);
+          _streamCandidatesCache[vid] = snapshot;
+          _streamUrlExpMs[vid] = DateTime.now().millisecondsSinceEpoch + (45 * 60 * 1000);
+          if (!completer.isCompleted) {
+            completer.complete(snapshot);
+          }
+        } else if (!completer.isCompleted) {
+          completer.complete(const []);
         }
       }
-      remaining--;
-      if (remaining == 0 && !completer.isCompleted) {
-        completer.complete(List<_OnlineStreamCandidate>.from(collected));
+
+      void handleResult(List<_OnlineStreamCandidate> list, {required bool isDirectPrimary}) {
+        if (list.isNotEmpty) {
+          collected.addAll(list);
+          collected.sort((a, b) => _candidatePriority(a).compareTo(_candidatePriority(b)));
+          _streamCandidatesCache[vid] = List<_OnlineStreamCandidate>.from(collected);
+          _streamUrlExpMs[vid] = DateTime.now().millisecondsSinceEpoch + (45 * 60 * 1000);
+
+          if (isDirectPrimary) {
+            // ANDROID_VR itag 140 llego: arrancar AL INSTANTE (1 sola conexion HTTP, sonido en ~0.4s)
+            finishNow();
+          } else if (!completer.isCompleted) {
+            // Si llego IOS-hls primero, dar solo 350ms de gracia a ANDROID_VR antes de arrancar HLS
+            iosGraceTimer ??= Timer(const Duration(milliseconds: 350), finishNow);
+          }
+        }
+        remaining--;
+        if (remaining == 0) {
+          finishNow();
+        }
       }
-    }
 
-    unawaited(
-      _fetchInnertubeStreams(
-        videoId: vid,
-        clientName: 'ANDROID_VR',
-        clientVersion: '1.60.19',
-        clientIdHeader: '28',
-        userAgent:
-            'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
-        extraClientFields: const {
-          'androidSdkVersion': 32,
-          'osName': 'Android',
-          'osVersion': '12L',
-          'deviceMake': 'Oculus',
-          'deviceModel': 'Quest 3',
-        },
-        timeout: const Duration(seconds: 4),
-      ).then(handleResult, onError: (_) => handleResult(const [])),
-    );
-
-    unawaited(
-      _fetchInnertubeStreams(
-        videoId: vid,
-        clientName: 'IOS',
-        clientVersion: '20.10.4',
-        clientIdHeader: '5',
-        userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
-        extraClientFields: const {
-          'deviceMake': 'Apple',
-          'deviceModel': 'iPhone16,2',
-          'osName': 'iPhone',
-          'osVersion': '18.3.2.22D82',
-        },
-        timeout: const Duration(seconds: 4),
-      ).then(handleResult, onError: (_) => handleResult(const [])),
-    );
-
-    try {
-      return await completer.future.timeout(
-        const Duration(milliseconds: 4200),
-        onTimeout: () => List<_OnlineStreamCandidate>.from(collected),
-      );
-    } catch (_) {
-      return List<_OnlineStreamCandidate>.from(collected);
-    }
-  }
-
-  Future<void> _prewarmOnlineSearchResults(List<MediaTrack> items) async {
-    final gen = ++_prewarmGen;
-    final top = items.take(3).toList();
-    for (final t in top) {
-      if (!mounted || gen != _prewarmGen) return;
-      final vid = t.onlineVideoId;
-      if (vid == null || vid.isEmpty) continue;
-      final now = DateTime.now().millisecondsSinceEpoch;
-      final cached = _streamCandidatesCache[vid];
-      final exp = _streamUrlExpMs[vid] ?? 0;
-      if (cached != null && cached.isNotEmpty && now < exp) continue;
-      try {
-        final list = await _fetchInnertubeStreams(
+      unawaited(
+        _fetchInnertubeStreams(
           videoId: vid,
           clientName: 'ANDROID_VR',
           clientVersion: '1.60.19',
@@ -3309,15 +3367,65 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
             'deviceMake': 'Oculus',
             'deviceModel': 'Quest 3',
           },
-          timeout: const Duration(seconds: 4),
+          timeout: const Duration(seconds: 5),
+        ).then((l) => handleResult(l, isDirectPrimary: true), onError: (_) => handleResult(const [], isDirectPrimary: true)),
+      );
+
+      unawaited(
+        _fetchInnertubeStreams(
+          videoId: vid,
+          clientName: 'IOS',
+          clientVersion: '20.10.4',
+          clientIdHeader: '5',
+          userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+          extraClientFields: const {
+            'deviceMake': 'Apple',
+            'deviceModel': 'iPhone16,2',
+            'osName': 'iPhone',
+            'osVersion': '18.3.2.22D82',
+          },
+          timeout: const Duration(seconds: 5),
+        ).then((l) => handleResult(l, isDirectPrimary: false), onError: (_) => handleResult(const [], isDirectPrimary: false)),
+      );
+
+      try {
+        return await completer.future.timeout(
+          const Duration(milliseconds: 5200),
+          onTimeout: () {
+            iosGraceTimer?.cancel();
+            return List<_OnlineStreamCandidate>.from(collected);
+          },
         );
-        if (list.isNotEmpty && gen == _prewarmGen) {
-          list.sort((a, b) => _candidatePriority(a).compareTo(_candidatePriority(b)));
-          _streamCandidatesCache[vid] = list;
-          _streamUrlExpMs[vid] = DateTime.now().millisecondsSinceEpoch + (45 * 60 * 1000);
-        }
-      } catch (_) {}
+      } catch (_) {
+        iosGraceTimer?.cancel();
+        return List<_OnlineStreamCandidate>.from(collected);
+      } finally {
+        _inFlightFastResolve.remove(vid);
+      }
     }
+
+    final future = runRace();
+    _inFlightFastResolve[vid] = future;
+    return future;
+  }
+
+  Future<void> _prewarmOnlineSearchResults(List<MediaTrack> items) async {
+    final gen = ++_prewarmGen;
+    final top = items.take(5).toList();
+    // Pre-cargar los primeros 5 resultados en paralelo para que al tocar cualquiera arranque al instante
+    await Future.wait(top.map((t) async {
+      if (!mounted || gen != _prewarmGen) return;
+      final vid = t.onlineVideoId;
+      if (vid == null || vid.isEmpty) return;
+      if (_isOnlineTrackDownloaded(t)) return;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final cached = _streamCandidatesCache[vid];
+      final exp = _streamUrlExpMs[vid] ?? 0;
+      if (cached != null && cached.isNotEmpty && now < exp) return;
+      try {
+        await _resolveFastStreamForPlay(t);
+      } catch (_) {}
+    }));
   }
 
   Future<List<_OnlineStreamCandidate>> _resolveOnlineCandidates(
@@ -4318,32 +4426,17 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       }
 
       if (!ok && !isCancelled()) {
-        final candidates = await _resolveOnlineCandidates(
-          track,
-          forceFresh: true,
-          skipExplodeFallback: true,
-        ).timeout(const Duration(seconds: 16), onTimeout: () => <_OnlineStreamCandidate>[]);
-
+        // Via rapida primero: obtener ANDROID_VR (itag 140) + IOS HLS en ~0.4s (sin esperar espejos muertos)
+        final fastCands = await _resolveFastStreamForPlay(track);
         if (isCancelled()) return;
 
-        // Separar rutas limpias para descargar (sin saltos ni bucles)
-        final vrDirect = candidates
+        final fastVr = fastCands
             .where((c) => !c.isHls && c.sourceLabel.startsWith('ANDROID_VR'))
             .toList();
-        final hlsCands = candidates.where((c) => c.isHls).toList();
-        final mirrorCands = candidates
-            .where((c) =>
-                !c.isHls &&
-                (c.sourceLabel.contains('cobalt') ||
-                    c.sourceLabel.contains('piped') ||
-                    c.sourceLabel.contains('invidious')))
-            .toList();
-        final otherDirect = candidates
-            .where((c) => !c.isHls && !vrDirect.contains(c) && !mirrorCands.contains(c))
-            .toList();
+        final fastHls = fastCands.where((c) => c.isHls).toList();
 
-        // 1) ANDROID_VR directo limpio (1 sola conexion HTTP/2, entrega .m4a con portada incrustada)
-        for (final cand in vrDirect.take(1)) {
+        // 1) ANDROID_VR itag 140 directo continuo (rapido, limpio, 0% -> 100% corrido con portada)
+        for (final cand in fastVr.take(1)) {
           if (await runDirectClean(cand)) {
             ok = true;
             break;
@@ -4351,10 +4444,10 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           if (isCancelled()) return;
         }
 
-        // 2) IOS HLS (.m3u8 en segmentos paralelos: YouTube nunca lo corta al 30%)
-        if (!ok && !isCancelled() && hlsCands.isNotEmpty) {
+        // 2) IOS HLS (.m3u8 en segmentos paralelos, YouTube nunca lo frena)
+        if (!ok && !isCancelled() && fastHls.isNotEmpty) {
           setIndeterminateStage('Cambiando ruta...');
-          for (final cand in hlsCands.take(2)) {
+          for (final cand in fastHls.take(1)) {
             if (await runHls(cand)) {
               ok = true;
               break;
@@ -4363,27 +4456,59 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
           }
         }
 
-        // 3) Espejos independientes (Cobalt / Piped / Invidious Proxy)
-        if (!ok && !isCancelled() && mirrorCands.isNotEmpty) {
-          setIndeterminateStage('Probando servidor...');
-          for (final cand in mirrorCands.take(3)) {
-            if (await runDirectClean(cand)) {
+        // 3) Solo si las 2 rutas directas fallaron, consultar rutas completas (espejos, TV, etc.)
+        if (!ok && !isCancelled()) {
+          setIndeterminateStage('Buscando servidor...');
+          final fullCands = await _resolveOnlineCandidates(
+            track,
+            forceFresh: true,
+            skipExplodeFallback: true,
+          ).timeout(const Duration(seconds: 12), onTimeout: () => <_OnlineStreamCandidate>[]);
+          if (isCancelled()) return;
+
+          final extraHls = fullCands.where((c) => c.isHls && fastHls.isEmpty).toList();
+          final mirrorCands = fullCands
+              .where((c) =>
+                  !c.isHls &&
+                  (c.sourceLabel.contains('cobalt') ||
+                      c.sourceLabel.contains('piped') ||
+                      c.sourceLabel.contains('invidious')))
+              .toList();
+          final otherDirect = fullCands
+              .where((c) =>
+                  !c.isHls &&
+                  !c.sourceLabel.startsWith('ANDROID_VR') &&
+                  !mirrorCands.contains(c))
+              .toList();
+
+          for (final cand in extraHls.take(1)) {
+            if (await runHls(cand)) {
               ok = true;
               break;
             }
             if (isCancelled()) return;
           }
-        }
 
-        // 4) Otros clientes directos (IOS m4a / ANDROID_TESTSUITE / TV / webm)
-        if (!ok && !isCancelled() && otherDirect.isNotEmpty) {
-          setIndeterminateStage('Probando alterno...');
-          for (final cand in otherDirect.take(2)) {
-            if (await runDirectClean(cand)) {
-              ok = true;
-              break;
+          if (!ok && !isCancelled() && mirrorCands.isNotEmpty) {
+            setIndeterminateStage('Probando servidor...');
+            for (final cand in mirrorCands.take(3)) {
+              if (await runDirectClean(cand)) {
+                ok = true;
+                break;
+              }
+              if (isCancelled()) return;
             }
-            if (isCancelled()) return;
+          }
+
+          if (!ok && !isCancelled() && otherDirect.isNotEmpty) {
+            setIndeterminateStage('Probando alterno...');
+            for (final cand in otherDirect.take(2)) {
+              if (await runDirectClean(cand)) {
+                ok = true;
+                break;
+              }
+              if (isCancelled()) return;
+            }
           }
         }
 
@@ -5031,7 +5156,12 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       bool usedFastTrack = false;
       if (track.isOnline) {
         final vid = track.onlineVideoId ?? '';
-        cachedLocalFile = _findCachedOnlineAudioFile(vid);
+        // Si esta cancion ya fue descargada, reproducir el archivo local en 0ms sin internet
+        final dlPath = _downloadedOnlineIds[vid];
+        if (dlPath != null && File(dlPath).existsSync()) {
+          cachedLocalFile = dlPath;
+        }
+        cachedLocalFile ??= _findCachedOnlineAudioFile(vid);
         if (cachedLocalFile == null) {
           // Via rapida (~0ms si ya esta pre-cargada, o ~300ms en carrera ANDROID_VR vs IOS)
           onlineStreams = await _resolveFastStreamForPlay(track);
@@ -5202,6 +5332,14 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         }
       }
 
+      if (_restoredSeekMs > 1500) {
+        final seekTarget = Duration(milliseconds: _restoredSeekMs);
+        _restoredSeekMs = 0;
+        unawaited(_audioHandler.seek(seekTarget));
+      } else {
+        _restoredSeekMs = 0;
+      }
+
       if (mounted && reqToken == _playRequestToken) {
         setState(() {
           _loadingOnlineTrack = false;
@@ -5211,6 +5349,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         _syncVinylAnimation();
       }
       unawaited(_applySavedEqualizer());
+      unawaited(_savePlaybackSession());
     } catch (e) {
       if (track.isOnline && track.onlineVideoId != null) {
         _streamCandidatesCache.remove(track.onlineVideoId);
@@ -5288,6 +5427,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     } else {
       if (_audioPlayer.playing) {
         await _audioHandler.pause();
+        unawaited(_savePlaybackSession());
       } else if (_audioPlayer.processingState == ProcessingState.idle ||
           _audioPlayer.duration == null) {
         await _playTrack(_currentTrack!, _activeAudioQueue, openSheet: true);
