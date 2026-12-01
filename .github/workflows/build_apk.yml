@@ -68,8 +68,7 @@ jobs:
           with open(manifest_path, "r", encoding="utf-8") as f:
               txt = f.read()
           if "android.permission.WAKE_LOCK" not in txt:
-              txt = txt.replace("<application", '    <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <application', 1)
+              txt = txt.replace("<application", '    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <application', 1)
           if "relaxfileprovider" not in txt:
               provider_xml = '''
                   <provider
