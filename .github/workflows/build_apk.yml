@@ -635,6 +635,67 @@ jobs:
           if [ -n "$MAIN_ACT" ]; then
             cat << 'EOF' >> "$MAIN_ACT"
 
+              private fun isFtypMp4(bytes: ByteArray): Boolean {
+                  return bytes.size >= 8 &&
+                      bytes[4] == 'f'.code.toByte() &&
+                      bytes[5] == 't'.code.toByte() &&
+                      bytes[6] == 'y'.code.toByte() &&
+                      bytes[7] == 'p'.code.toByte()
+              }
+
+              // Extrae las cajas de cabecera (ftyp + moov) de un segmento MP4 autoinicializable
+              private fun extractMp4InitPrefix(bytes: ByteArray): ByteArray? {
+                  if (!isFtypMp4(bytes)) return null
+                  var pos = 0
+                  var hasMoov = false
+                  while (pos + 8 <= bytes.size) {
+                      val b0 = bytes[pos].toInt() and 0xFF
+                      val b1 = bytes[pos + 1].toInt() and 0xFF
+                      val b2 = bytes[pos + 2].toInt() and 0xFF
+                      val b3 = bytes[pos + 3].toInt() and 0xFF
+                      val sz = ((b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3).toLong() and 0xFFFFFFFFL
+                      if (sz < 8L || pos + sz > bytes.size.toLong()) break
+                      val t = String(bytes, pos + 4, 4, Charsets.ISO_8859_1)
+                      if (t == "moov") {
+                          hasMoov = true
+                          pos += sz.toInt()
+                      } else if (t == "ftyp" || t == "free" || t == "skip") {
+                          pos += sz.toInt()
+                      } else {
+                          break
+                      }
+                  }
+                  return if (hasMoov && pos > 16) bytes.copyOfRange(0, pos) else null
+              }
+
+              // Construye un MediaFormat limpio sin KEY_DURATION de un solo segmento (evita que quede pegado en 00:05)
+              private fun buildCleanAudioFormat(src: MediaFormat): MediaFormat {
+                  return try {
+                      val mime = src.getString(MediaFormat.KEY_MIME) ?: return src
+                      val sr = src.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                      val ch = src.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                      val clean = MediaFormat.createAudioFormat(mime, sr, ch)
+                      if (src.containsKey("csd-0")) {
+                          clean.setByteBuffer("csd-0", src.getByteBuffer("csd-0"))
+                      }
+                      if (src.containsKey("csd-1")) {
+                          clean.setByteBuffer("csd-1", src.getByteBuffer("csd-1"))
+                      }
+                      if (src.containsKey(MediaFormat.KEY_AAC_PROFILE)) {
+                          clean.setInteger(MediaFormat.KEY_AAC_PROFILE, src.getInteger(MediaFormat.KEY_AAC_PROFILE))
+                      }
+                      if (src.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                          clean.setInteger(MediaFormat.KEY_BIT_RATE, src.getInteger(MediaFormat.KEY_BIT_RATE))
+                      }
+                      if (src.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                          clean.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, src.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+                      }
+                      clean
+                  } catch (_: Exception) {
+                      src
+                  }
+              }
+
               private fun runNativeHlsDownload(
                   id: String,
                   rawUrl: String,
@@ -643,6 +704,8 @@ jobs:
                   cancelFlag: AtomicBoolean
               ): Map<String, Any> {
                   val destFile = File(destPath)
+                  val segTempFile = File(destPath + ".seg.mp4")
+                  val rawAacFile = File(destPath + ".raw.aac")
                   val startedMs = System.currentTimeMillis()
                   try {
                       emitDownloadProgress(id, -1.0, 0L, 0L, 0L, "Conectando audio...")
@@ -739,120 +802,241 @@ jobs:
                       emitDownloadProgress(id, 0.02, 0L, 0L, 0L, "Descargando")
 
                       if (destFile.exists()) destFile.delete()
+                      if (rawAacFile.exists()) rawAacFile.delete()
+                      if (segTempFile.exists()) segTempFile.delete()
+
+                      var initData: ByteArray? = null
+                      if (initMapUri != null) {
+                          initData = fetchBytesOkHttp(id, initMapUri.toString(), headers, cancelFlag, initMapRange)
+                              ?: return mapOf("ok" to false, "error" to "HLS init")
+                      }
+
                       var detectedExt = "m4a"
-                      var totalWritten = 0L
+                      var totalDownloadedBytes = (initData?.size ?: 0).toLong()
                       var checkedFormat = false
                       var isMpegTs = false
+                      var isRawAdts = false
+                      var useSegmentMuxer = false
+
+                      var muxer: MediaMuxer? = null
+                      var muxTrackIdx = -1
+                      var byteBuf: ByteBuffer? = null
+                      val bufInfo = MediaCodec.BufferInfo()
+                      var frameDurUs = 23220L
+                      var segStartPtsUs = 0L
+                      var lastWrittenPtsUs = -1L
+                      var totalSamples = 0
+                      var rawAacFos: FileOutputStream? = null
+
                       val pool = Executors.newFixedThreadPool(3)
 
                       try {
-                          FileOutputStream(destFile).use { fos ->
-                              if (initMapUri != null) {
-                                  val initData = fetchBytesOkHttp(id, initMapUri.toString(), headers, cancelFlag, initMapRange)
-                                      ?: return mapOf("ok" to false, "error" to "HLS init")
-                                  fos.write(initData)
-                                  totalWritten += initData.size.toLong()
-                                  checkedFormat = true
-                                  detectedExt = "m4a"
+                          val batchSize = 3
+                          var start = 0
+                          while (start < segments.size) {
+                              if (cancelFlag.get()) {
+                                  return mapOf("ok" to false, "error" to "Cancelada")
+                              }
+                              val end = min(start + batchSize, segments.size)
+                              val futures = ArrayList<Future<ByteArray?>>()
+                              for (idx in start until end) {
+                                  val segUrl = segments[idx].first.toString()
+                                  val segRange = segments[idx].second
+                                  futures.add(pool.submit(Callable<ByteArray?> {
+                                      var data: ByteArray? = null
+                                      for (att in 0 until 3) {
+                                          if (cancelFlag.get()) break
+                                          data = fetchBytesOkHttp(id, segUrl, headers, cancelFlag, segRange)
+                                          if (data != null && data.isNotEmpty()) break
+                                          try { Thread.sleep(200L) } catch (_: Exception) {}
+                                      }
+                                      data
+                                  }))
                               }
 
-                              val batchSize = 3
-                              var start = 0
-                              while (start < segments.size) {
-                                  if (cancelFlag.get()) {
-                                      return mapOf("ok" to false, "error" to "Cancelada")
+                              for (f in futures) {
+                                  val segBytes = try {
+                                      f.get(18, TimeUnit.SECONDS)
+                                  } catch (_: Exception) {
+                                      null
                                   }
-                                  val end = min(start + batchSize, segments.size)
-                                  val futures = ArrayList<Future<ByteArray?>>()
-                                  for (idx in start until end) {
-                                      val segUrl = segments[idx].first.toString()
-                                      val segRange = segments[idx].second
-                                      futures.add(pool.submit(Callable<ByteArray?> {
-                                          var data: ByteArray? = null
-                                          for (att in 0 until 3) {
-                                              if (cancelFlag.get()) break
-                                              data = fetchBytesOkHttp(id, segUrl, headers, cancelFlag, segRange)
-                                              if (data != null && data.isNotEmpty()) break
-                                              try { Thread.sleep(200L) } catch (_: Exception) {}
-                                          }
-                                          data
-                                      }))
+                                  if (segBytes == null || segBytes.isEmpty()) {
+                                      cancelAllCalls(id)
+                                      return mapOf("ok" to false, "error" to "Segmento HLS")
                                   }
+                                  totalDownloadedBytes += segBytes.size.toLong()
 
-                                  for (f in futures) {
-                                      val segBytes = try {
-                                          f.get(18, TimeUnit.SECONDS)
-                                      } catch (_: Exception) {
-                                          null
-                                      }
-                                      if (segBytes == null || segBytes.isEmpty()) {
-                                          cancelAllCalls(id)
-                                          return mapOf("ok" to false, "error" to "Segmento HLS")
-                                      }
-                                      if (!checkedFormat) {
-                                          checkedFormat = true
-                                          val b0 = segBytes[0].toInt() and 0xFF
-                                          val b1 = if (segBytes.size > 1) (segBytes[1].toInt() and 0xFF) else 0
-                                          if (segBytes.size >= 188 && b0 == 0x47) {
-                                              isMpegTs = true
-                                              detectedExt = "aac"
-                                          } else if (segBytes.size >= 2 && b0 == 0xFF && (b1 and 0xF0) == 0xF0) {
-                                              detectedExt = "aac"
-                                          } else {
-                                              detectedExt = "m4a"
-                                          }
-                                      }
-                                      if (isMpegTs) {
-                                          val aac = extractAudioFromMpegTs(segBytes)
-                                          if (aac.isNotEmpty()) {
-                                              fos.write(aac)
-                                              totalWritten += aac.size.toLong()
-                                          }
+                                  if (!checkedFormat) {
+                                      checkedFormat = true
+                                      val b0 = segBytes[0].toInt() and 0xFF
+                                      val b1 = if (segBytes.size > 1) (segBytes[1].toInt() and 0xFF) else 0
+                                      if (initData == null && segBytes.size >= 188 && b0 == 0x47) {
+                                          isMpegTs = true
+                                          detectedExt = "aac"
+                                          rawAacFos = FileOutputStream(rawAacFile)
+                                      } else if (initData == null && segBytes.size >= 2 && b0 == 0xFF && (b1 and 0xF0) == 0xF0) {
+                                          isRawAdts = true
+                                          detectedExt = "aac"
+                                          rawAacFos = FileOutputStream(rawAacFile)
                                       } else {
-                                          fos.write(segBytes)
-                                          totalWritten += segBytes.size.toLong()
+                                          useSegmentMuxer = true
+                                          detectedExt = "m4a"
+                                          if (initData == null && isFtypMp4(segBytes)) {
+                                              initData = extractMp4InitPrefix(segBytes)
+                                          }
                                       }
                                   }
 
-                                  val elapsedSec = ((System.currentTimeMillis() - startedMs).coerceAtLeast(300L)) / 1000.0
-                                  val spd = (totalWritten / elapsedSec).toLong()
-                                  val estTotal = if (end > 0) (totalWritten * segments.size / end) else 0L
-                                  val prog = (end.toDouble() / segments.size.toDouble()).coerceIn(0.03, 0.96)
-                                  emitDownloadProgress(id, prog, totalWritten, estTotal, spd, "Descargando")
-                                  start = end
+                                  if (isMpegTs) {
+                                      val aac = extractAudioFromMpegTs(segBytes)
+                                      if (aac.isNotEmpty()) {
+                                          rawAacFos?.write(aac)
+                                      }
+                                  } else if (isRawAdts) {
+                                      rawAacFos?.write(segBytes)
+                                  } else if (useSegmentMuxer) {
+                                      // Remuxar CADA segmento fMP4 individualmente en un unico MediaMuxer
+                                      // para acumular la duracion completa (3:11) y evitar que MediaExtractor corte a 00:05
+                                      FileOutputStream(segTempFile).use { sf ->
+                                          val needInit = initData != null && !isFtypMp4(segBytes)
+                                          if (needInit) {
+                                              sf.write(initData)
+                                          }
+                                          sf.write(segBytes)
+                                          sf.flush()
+                                      }
+
+                                      val segExtractor = MediaExtractor()
+                                      try {
+                                          segExtractor.setDataSource(segTempFile.absolutePath)
+                                          var audioIdx = -1
+                                          var audioFmt: MediaFormat? = null
+                                          for (ti in 0 until segExtractor.trackCount) {
+                                              val fmt = segExtractor.getTrackFormat(ti)
+                                              val mime = (fmt.getString(MediaFormat.KEY_MIME) ?: "").lowercase()
+                                              if (mime.startsWith("audio/mp4a") || mime == "audio/mpeg" || mime == "audio/aac") {
+                                                  audioIdx = ti
+                                                  audioFmt = fmt
+                                                  break
+                                              }
+                                          }
+                                          if (audioIdx >= 0 && audioFmt != null) {
+                                              segExtractor.selectTrack(audioIdx)
+                                              if (muxer == null) {
+                                                  val cleanFmt = buildCleanAudioFormat(audioFmt)
+                                                  val sr = try {
+                                                      cleanFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                                                  } catch (_: Exception) {
+                                                      44100
+                                                  }
+                                                  if (sr > 0) {
+                                                      frameDurUs = (1024L * 1000000L) / sr.toLong()
+                                                  }
+                                                  val maxSz = try {
+                                                      cleanFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceAtLeast(256 * 1024)
+                                                  } catch (_: Exception) {
+                                                      256 * 1024
+                                                  }
+                                                  byteBuf = ByteBuffer.allocate(maxSz)
+                                                  muxer = MediaMuxer(destFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                                                  muxTrackIdx = muxer!!.addTrack(cleanFmt)
+                                                  muxer!!.start()
+                                              }
+
+                                              val bb = byteBuf!!
+                                              var segFirstRawPts = -1L
+                                              var segSamples = 0
+                                              while (segSamples < 25000) {
+                                                  bb.clear()
+                                                  val sz = segExtractor.readSampleData(bb, 0)
+                                                  if (sz < 0) break
+                                                  if (sz > 0) {
+                                                      val rawPts = segExtractor.sampleTime
+                                                      if (segFirstRawPts < 0L) {
+                                                          segFirstRawPts = if (rawPts >= 0L) rawPts else 0L
+                                                      }
+                                                      val relPts = if (rawPts >= segFirstRawPts) {
+                                                          rawPts - segFirstRawPts
+                                                      } else {
+                                                          segSamples.toLong() * frameDurUs
+                                                      }
+                                                      var pts = segStartPtsUs + relPts
+                                                      if (lastWrittenPtsUs >= 0L && pts <= lastWrittenPtsUs) {
+                                                          pts = lastWrittenPtsUs + frameDurUs
+                                                      }
+                                                      bufInfo.offset = 0
+                                                      bufInfo.size = sz
+                                                      bufInfo.presentationTimeUs = pts
+                                                      bufInfo.flags = if ((segExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                                                          MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                                      } else {
+                                                          0
+                                                      }
+                                                      muxer!!.writeSampleData(muxTrackIdx, bb, bufInfo)
+                                                      lastWrittenPtsUs = pts
+                                                      totalSamples++
+                                                      segSamples++
+                                                  }
+                                                  if (!segExtractor.advance()) break
+                                              }
+                                              if (lastWrittenPtsUs >= 0L) {
+                                                  segStartPtsUs = lastWrittenPtsUs + frameDurUs
+                                              }
+                                          }
+                                      } finally {
+                                          try { segExtractor.release() } catch (_: Exception) {}
+                                      }
+                                  }
                               }
-                              fos.flush()
+
+                              val elapsedSec = ((System.currentTimeMillis() - startedMs).coerceAtLeast(300L)) / 1000.0
+                              val spd = (totalDownloadedBytes / elapsedSec).toLong()
+                              val estTotal = if (end > 0) (totalDownloadedBytes * segments.size / end) else 0L
+                              val prog = (end.toDouble() / segments.size.toDouble()).coerceIn(0.03, 0.96)
+                              emitDownloadProgress(id, prog, totalDownloadedBytes, estTotal, spd, "Descargando")
+                              start = end
                           }
+
+                          if (useSegmentMuxer && muxer != null) {
+                              emitDownloadProgress(id, 0.96, totalDownloadedBytes, totalDownloadedBytes, 0L, "Finalizando...")
+                              muxer!!.stop()
+                              muxer!!.release()
+                              muxer = null
+                              if (totalSamples < 15 || !destFile.exists() || destFile.length() < 4096L) {
+                                  try { destFile.delete() } catch (_: Exception) {}
+                                  return mapOf("ok" to false, "error" to "HLS vacío")
+                              }
+                              return mapOf("ok" to true, "ext" to "m4a", "bytes" to destFile.length())
+                          }
+
+                          if (isMpegTs || isRawAdts) {
+                              rawAacFos?.flush()
+                              rawAacFos?.close()
+                              rawAacFos = null
+                              if (!rawAacFile.exists() || rawAacFile.length() < 4096L) {
+                                  return mapOf("ok" to false, "error" to "HLS corto")
+                              }
+                              emitDownloadProgress(id, 0.96, rawAacFile.length(), rawAacFile.length(), 0L, "Finalizando...")
+                              if (remuxAudioToStandardM4a(rawAacFile, destFile)) {
+                                  return mapOf("ok" to true, "ext" to "m4a", "bytes" to destFile.length())
+                              }
+                              if (rawAacFile.renameTo(destFile)) {
+                                  return mapOf("ok" to true, "ext" to "aac", "bytes" to destFile.length())
+                              }
+                          }
+
+                          return mapOf("ok" to false, "error" to "Sin audio HLS")
                       } finally {
                           pool.shutdownNow()
+                          try { muxer?.release() } catch (_: Exception) {}
+                          try { rawAacFos?.close() } catch (_: Exception) {}
+                          try { if (segTempFile.exists()) segTempFile.delete() } catch (_: Exception) {}
+                          try { if (rawAacFile.exists()) rawAacFile.delete() } catch (_: Exception) {}
                       }
-
-                      if (totalWritten < 4096L) {
-                          try { destFile.delete() } catch (_: Exception) {}
-                          return mapOf("ok" to false, "error" to "HLS corto")
-                      }
-                      // Convertir fMP4/ADTS HLS a .m4a estandar con duracion exacta (mvhd) y seek perfecto
-                      emitDownloadProgress(id, 0.96, totalWritten, totalWritten, 0L, "Finalizando...")
-                      val remuxFile = File(destPath + ".remux.m4a")
-                      if (remuxAudioToStandardM4a(destFile, remuxFile)) {
-                          try { destFile.delete() } catch (_: Exception) {}
-                          if (remuxFile.renameTo(destFile)) {
-                              detectedExt = "m4a"
-                              totalWritten = destFile.length()
-                          } else {
-                              try {
-                                  remuxFile.copyTo(destFile, overwrite = true)
-                                  remuxFile.delete()
-                                  detectedExt = "m4a"
-                                  totalWritten = destFile.length()
-                              } catch (_: Exception) {}
-                          }
-                      } else {
-                          try { if (remuxFile.exists()) remuxFile.delete() } catch (_: Exception) {}
-                      }
-                      return mapOf("ok" to true, "ext" to detectedExt, "bytes" to totalWritten)
                   } catch (e: Exception) {
                       try { destFile.delete() } catch (_: Exception) {}
+                      try { segTempFile.delete() } catch (_: Exception) {}
+                      try { rawAacFile.delete() } catch (_: Exception) {}
                       return mapOf("ok" to false, "error" to (e.message ?: "Error HLS"))
                   }
               }
@@ -869,12 +1053,13 @@ jobs:
                   }
               }
 
-              // Remuxa sin perdida (sin recodificar, ~150ms) cualquier fMP4/HLS o ADTS .aac a un .m4a estandar
-              // con duracion real (mvhd), tabla de salto (seek) y soporte completo para portada incrustada.
+              // Remuxa sin perdida (sin recodificar, ~150ms) cualquier .aac / .m4a a un .m4a estandar
+              // con duracion real (mvhd), tabla de salto (seek) y proteccion contra truncado.
               private fun remuxAudioToStandardM4a(inputFile: File, outputFile: File): Boolean {
                   val extractor = MediaExtractor()
                   var muxer: MediaMuxer? = null
                   return try {
+                      val inputLen = inputFile.length()
                       extractor.setDataSource(inputFile.absolutePath)
                       var audioTrackIndex = -1
                       var audioFormat: MediaFormat? = null
@@ -891,12 +1076,19 @@ jobs:
                       extractor.selectTrack(audioTrackIndex)
 
                       if (outputFile.exists()) outputFile.delete()
+                      val cleanFmt = buildCleanAudioFormat(audioFormat)
                       muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-                      val muxTrackIdx = muxer.addTrack(audioFormat)
+                      val muxTrackIdx = muxer.addTrack(cleanFmt)
                       muxer.start()
 
+                      val sr = try {
+                          cleanFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                      } catch (_: Exception) {
+                          44100
+                      }
+                      val frameDurUs = if (sr > 0) (1024L * 1000000L) / sr.toLong() else 23220L
                       val maxBuf = try {
-                          audioFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceAtLeast(256 * 1024)
+                          cleanFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceAtLeast(256 * 1024)
                       } catch (_: Exception) {
                           256 * 1024
                       }
@@ -912,10 +1104,10 @@ jobs:
                           if (sampleSize > 0) {
                               var pts = extractor.sampleTime
                               if (pts < 0L) {
-                                  pts = if (lastPts >= 0L) lastPts + 23220L else 0L
+                                  pts = if (lastPts >= 0L) lastPts + frameDurUs else 0L
                               }
                               if (lastPts >= 0L && pts <= lastPts) {
-                                  pts = lastPts + 1L
+                                  pts = lastPts + frameDurUs
                               }
                               lastPts = pts
                               bufInfo.offset = 0
@@ -934,7 +1126,15 @@ jobs:
                       muxer.stop()
                       muxer.release()
                       muxer = null
-                      sampleCount > 10 && outputFile.exists() && outputFile.length() > 4096L
+                      val outLen = if (outputFile.exists()) outputFile.length() else 0L
+                      // Proteccion anti-truncado: jamas aceptar una salida diminuta frente a un archivo grande
+                      val notTruncated = inputLen < 150000L || outLen >= (inputLen * 55L / 100L)
+                      if (sampleCount > 10 && outLen > 4096L && notTruncated) {
+                          true
+                      } else {
+                          try { outputFile.delete() } catch (_: Exception) {}
+                          false
+                      }
                   } catch (_: Exception) {
                       try { outputFile.delete() } catch (_: Exception) {}
                       false
