@@ -378,6 +378,57 @@ class _DownloadJobState {
   }
 }
 
+class _RadialMenuAction {
+  final IconData icon;
+  final String label;
+  final Color? iconColor;
+  final bool isDestructive;
+  final VoidCallback onSelect;
+
+  const _RadialMenuAction({
+    required this.icon,
+    required this.label,
+    this.iconColor,
+    this.isDestructive = false,
+    required this.onSelect,
+  });
+}
+
+class _RadialMenuState {
+  final MediaTrack track;
+  final Offset anchor;
+  final Offset ringCenter;
+  final Offset fingerPos;
+  final List<_RadialMenuAction> actions;
+  final List<Offset> buttonCenters;
+  final int hoveredIndex;
+
+  const _RadialMenuState({
+    required this.track,
+    required this.anchor,
+    required this.ringCenter,
+    required this.fingerPos,
+    required this.actions,
+    required this.buttonCenters,
+    this.hoveredIndex = -1,
+  });
+
+  _RadialMenuState copyWith({
+    Offset? fingerPos,
+    int? hoveredIndex,
+  }) {
+    return _RadialMenuState(
+      track: track,
+      anchor: anchor,
+      ringCenter: ringCenter,
+      fingerPos: fingerPos ?? this.fingerPos,
+      actions: actions,
+      buttonCenters: buttonCenters,
+      hoveredIndex: hoveredIndex ?? this.hoveredIndex,
+    );
+  }
+}
+
 // --- Servicio de audio nativo + Ecualizador Android + Refuerzo de bajos ---
 
 class RelaxAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
@@ -1816,6 +1867,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
 
   late final AnimationController _sheetController;
   late final AnimationController _vinylController;
+  late final AnimationController _radialOpenCtrl;
+  late final AnimationController _radialFloatCtrl;
   late final PageController _playerPageCtrl;
   late final PageController _tabPageCtrl;
   int _playerPageIndex = 1; // 0: Letras pantalla completa (deslizando a la derecha), 1: Reproductor
@@ -1961,6 +2014,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   final ValueNotifier<double?> _draggingSeekNotifier = ValueNotifier<double?>(null);
   final ValueNotifier<bool> _sheetOpenNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<bool> _sheetFullNotifier = ValueNotifier<bool>(false);
+  final ValueNotifier<_RadialMenuState?> _radialMenuNotifier = ValueNotifier<_RadialMenuState?>(null);
   String _extDownloadsDir = '';
   String _extVideosDir = '';
 
@@ -1995,6 +2049,15 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     _vinylController = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 14),
+    );
+    _radialOpenCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 280),
+      reverseDuration: const Duration(milliseconds: 160),
+    );
+    _radialFloatCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2800),
     );
     _playerPageCtrl = PageController(initialPage: 1);
     _tabPageCtrl = PageController(initialPage: 0);
@@ -2523,11 +2586,14 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     _sheetController.removeListener(_onSheetAnimTick);
     _sheetController.dispose();
     _vinylController.dispose();
+    _radialOpenCtrl.dispose();
+    _radialFloatCtrl.dispose();
     _playerPageCtrl.dispose();
     _tabPageCtrl.dispose();
     _draggingSeekNotifier.dispose();
     _sheetOpenNotifier.dispose();
     _sheetFullNotifier.dispose();
+    _radialMenuNotifier.dispose();
     _downloadingProgressNotifier.dispose();
     _lyricsScrollCtrl.dispose();
     _musicSearchCtrl.dispose();
@@ -7631,6 +7697,566 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     );
   }
 
+  // --- Menu radial estilo Pinterest al mantener presionado ---
+
+  List<_RadialMenuAction> _buildRadialActionsFor(MediaTrack track) {
+    final isFav = _favorites.contains(track.path);
+    final isPriv = _privatePaths.contains(track.path);
+    final actions = <_RadialMenuAction>[];
+
+    if (!track.isVideo) {
+      actions.add(
+        _RadialMenuAction(
+          icon: Icons.playlist_play_rounded,
+          label: 'Reproducir siguiente',
+          onSelect: () => _playNextInQueue(track),
+        ),
+      );
+      actions.add(
+        _RadialMenuAction(
+          icon: Icons.queue_music_rounded,
+          label: 'Agregar al final de la cola',
+          onSelect: () => _appendToQueue(track),
+        ),
+      );
+      actions.add(
+        _RadialMenuAction(
+          icon: Icons.playlist_add_rounded,
+          label: 'Agregar a una lista',
+          onSelect: () {
+            if (track.isOnline) _rememberOnlineTrack(track);
+            _showAddToPlaylistDialog(track.path);
+          },
+        ),
+      );
+      if (track.isOnline) {
+        final audioDone = _isOnlineTrackDownloaded(track);
+        final videoDone = _isOnlineVideoDownloaded(track);
+        actions.add(
+          _RadialMenuAction(
+            icon: Icons.ondemand_video_rounded,
+            label: 'Ver video en línea',
+            onSelect: () => _playTrack(
+              _asOnlineVideoTrack(track),
+              [_asOnlineVideoTrack(track)],
+              openSheet: true,
+            ),
+          ),
+        );
+        actions.add(
+          _RadialMenuAction(
+            icon: audioDone ? Icons.download_done_rounded : Icons.download_rounded,
+            label: audioDone ? 'Audio ya en Música' : 'Descargar solo audio',
+            onSelect: () => _downloadOnlineTrack(track),
+          ),
+        );
+        actions.add(
+          _RadialMenuAction(
+            icon: videoDone ? Icons.download_done_rounded : Icons.videocam_rounded,
+            label: videoDone ? 'Video ya en Videos' : 'Descargar video',
+            onSelect: () => _downloadOnlineVideoTrack(track),
+          ),
+        );
+      } else {
+        actions.add(
+          _RadialMenuAction(
+            icon: Icons.edit_rounded,
+            label: 'Editar canción',
+            onSelect: () => _showEditTrackSheet(track),
+          ),
+        );
+      }
+    }
+
+    actions.add(
+      _RadialMenuAction(
+        icon: isFav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+        label: isFav ? 'Quitar de Favoritos' : 'Guardar en Favoritos',
+        iconColor: isFav ? _accent : null,
+        onSelect: () => _toggleFavorite(track.path, track: track),
+      ),
+    );
+
+    if (!track.isOnline) {
+      actions.add(
+        _RadialMenuAction(
+          icon: isPriv ? Icons.visibility_rounded : Icons.lock_outline_rounded,
+          label: isPriv ? 'Sacar de Zona Privada' : 'Mover a Zona Privada',
+          onSelect: () => isPriv ? _removeFromPrivate(track.path) : _moveToPrivate(track.path),
+        ),
+      );
+      actions.add(
+        _RadialMenuAction(
+          icon: Icons.delete_outline_rounded,
+          label: 'Eliminar del dispositivo',
+          iconColor: const Color(0xFFFF5252),
+          isDestructive: true,
+          onSelect: () => _confirmDeleteTrack(track),
+        ),
+      );
+    }
+
+    return actions;
+  }
+
+  void _openRadialTrackMenu(MediaTrack track, Offset globalPos) {
+    final actions = _buildRadialActionsFor(track);
+    if (actions.isEmpty) return;
+
+    final mq = MediaQuery.of(context);
+    final size = mq.size;
+    final pad = mq.padding;
+    final topSafe = pad.top + 132.0; // Espacio reservado arriba para el nombre de la cancion + etiqueta
+    final bottomSafe = size.height - pad.bottom - 44.0;
+    const edgeMargin = 42.0;
+
+    final n = actions.length;
+    late Offset ringCenter;
+    final buttonCenters = <Offset>[];
+
+    if (n <= 4) {
+      // Arco elegante estilo Pinterest (para videos locales con 3 opciones)
+      const double radius = 94.0;
+      ringCenter = Offset(
+        globalPos.dx.clamp(edgeMargin + 12.0, size.width - edgeMargin - 12.0),
+        globalPos.dy.clamp(topSafe + 34.0, bottomSafe - 34.0),
+      );
+      final horizBias = ((size.width / 2.0 - ringCenter.dx) / max(1.0, size.width / 2.0)).clamp(-1.0, 1.0);
+      final openUp = ringCenter.dy > topSafe + radius + 30.0;
+      final baseAngle = openUp ? (-pi / 2.0 + horizBias * 0.58) : (pi / 2.0 - horizBias * 0.58);
+      const double step = 0.78;
+      final startAngle = baseAngle - ((n - 1) * step) / 2.0;
+
+      for (int i = 0; i < n; i++) {
+        final a = startAngle + i * step;
+        buttonCenters.add(
+          Offset(
+            ringCenter.dx + cos(a) * radius,
+            ringCenter.dy + sin(a) * radius,
+          ),
+        );
+      }
+      // Empujar el arco suavemente hacia dentro si algun circulo tocara un borde
+      double shiftX = 0.0;
+      double shiftY = 0.0;
+      for (final p in buttonCenters) {
+        if (p.dx < edgeMargin) shiftX = max(shiftX, edgeMargin - p.dx);
+        if (p.dx > size.width - edgeMargin) shiftX = min(shiftX, (size.width - edgeMargin) - p.dx);
+        if (p.dy < topSafe) shiftY = max(shiftY, topSafe - p.dy);
+        if (p.dy > bottomSafe) shiftY = min(shiftY, bottomSafe - p.dy);
+      }
+      if (shiftX != 0.0 || shiftY != 0.0) {
+        for (int i = 0; i < buttonCenters.length; i++) {
+          buttonCenters[i] = buttonCenters[i] + Offset(shiftX, shiftY);
+        }
+      }
+    } else {
+      // Circulo completo alrededor del toque (para canciones locales y resultados en linea)
+      final radius = min(102.0, (size.width - 104.0) / 2.0).clamp(84.0, 102.0);
+      final minX = radius + edgeMargin;
+      final maxX = size.width - radius - edgeMargin;
+      final minY = topSafe + radius + 12.0;
+      final maxY = bottomSafe - radius - 8.0;
+
+      final cx = minX <= maxX ? globalPos.dx.clamp(minX, maxX) : size.width / 2.0;
+      final cy = minY <= maxY ? globalPos.dy.clamp(minY, maxY) : (topSafe + bottomSafe) / 2.0;
+      ringCenter = Offset(cx, cy);
+
+      for (int i = 0; i < n; i++) {
+        final a = -pi / 2.0 + (2.0 * pi * i / n);
+        buttonCenters.add(
+          Offset(
+            ringCenter.dx + cos(a) * radius,
+            ringCenter.dy + sin(a) * radius,
+          ),
+        );
+      }
+    }
+
+    HapticFeedback.mediumImpact();
+    _radialMenuNotifier.value = _RadialMenuState(
+      track: track,
+      anchor: globalPos,
+      ringCenter: ringCenter,
+      fingerPos: globalPos,
+      actions: actions,
+      buttonCenters: buttonCenters,
+      hoveredIndex: -1,
+    );
+    _radialOpenCtrl.forward(from: 0.0);
+    if (!_radialFloatCtrl.isAnimating) {
+      _radialFloatCtrl.repeat();
+    }
+  }
+
+  int _hitTestRadialButton(_RadialMenuState state, Offset globalPos) {
+    int bestIdx = -1;
+    double bestDist = 48.0; // Radio comodo de deteccion al arrastrar el dedo
+    for (int i = 0; i < state.buttonCenters.length; i++) {
+      final d = (globalPos - state.buttonCenters[i]).distance;
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  void _updateRadialTrackMenu(Offset globalPos) {
+    final state = _radialMenuNotifier.value;
+    if (state == null) return;
+    final hit = _hitTestRadialButton(state, globalPos);
+    if (hit != state.hoveredIndex) {
+      if (hit >= 0) {
+        HapticFeedback.selectionClick();
+      }
+    }
+    _radialMenuNotifier.value = state.copyWith(
+      fingerPos: globalPos,
+      hoveredIndex: hit,
+    );
+  }
+
+  void _endRadialTrackMenu(Offset globalPos) {
+    final state = _radialMenuNotifier.value;
+    if (state == null) return;
+    final hit = _hitTestRadialButton(state, globalPos);
+    if (hit >= 0 && hit < state.actions.length) {
+      final action = state.actions[hit];
+      HapticFeedback.mediumImpact();
+      _closeRadialTrackMenu();
+      action.onSelect();
+      return;
+    }
+    // Si solto el dedo casi en el mismo sitio sin arrastrar, dejarlo abierto para tocar un circulo o fuera para cerrar
+    final moved = (globalPos - state.anchor).distance;
+    if (moved < 28.0) {
+      _radialMenuNotifier.value = state.copyWith(hoveredIndex: -1);
+      return;
+    }
+    _closeRadialTrackMenu();
+  }
+
+  void _closeRadialTrackMenu() {
+    if (_radialMenuNotifier.value == null) return;
+    _radialFloatCtrl.stop();
+    _radialOpenCtrl.reset();
+    _radialMenuNotifier.value = null;
+  }
+
+  Widget _buildRadialTrackMenuOverlay(_RadialMenuState state) {
+    final track = state.track;
+    final pad = MediaQuery.of(context).padding;
+    final acc = _accent;
+    final hoveredAction = (state.hoveredIndex >= 0 && state.hoveredIndex < state.actions.length)
+        ? state.actions[state.hoveredIndex]
+        : null;
+
+    Widget trackThumb;
+    final coverFile = (!track.isVideo && track.coverPath != null) ? File(track.coverPath!) : null;
+    if (coverFile != null && coverFile.existsSync()) {
+      trackThumb = ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: Image.file(
+          coverFile,
+          width: 40,
+          height: 40,
+          fit: BoxFit.cover,
+          cacheWidth: 120,
+          gaplessPlayback: true,
+        ),
+      );
+    } else if (track.remoteArtUrl != null && track.remoteArtUrl!.isNotEmpty) {
+      trackThumb = ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: Image.network(
+          track.remoteArtUrl!,
+          width: 40,
+          height: 40,
+          fit: BoxFit.cover,
+          cacheWidth: 120,
+          gaplessPlayback: true,
+          errorBuilder: (_, __, ___) => Container(
+            width: 40,
+            height: 40,
+            color: withA(acc, 0.24),
+            child: Icon(track.isVideo ? Icons.movie_rounded : Icons.music_note_rounded, color: acc, size: 20),
+          ),
+        ),
+      );
+    } else {
+      trackThumb = Container(
+        width: 40,
+        height: 40,
+        decoration: BoxDecoration(
+          color: withA(acc, 0.24),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Icon(
+          track.isVideo ? Icons.play_circle_fill_rounded : Icons.music_note_rounded,
+          color: acc,
+          size: 22,
+        ),
+      );
+    }
+
+    return Positioned.fill(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: _closeRadialTrackMenu,
+        onPanStart: (d) => _updateRadialTrackMenu(d.globalPosition),
+        onPanUpdate: (d) => _updateRadialTrackMenu(d.globalPosition),
+        onPanEnd: (_) {
+          final cur = _radialMenuNotifier.value;
+          if (cur == null) return;
+          if (cur.hoveredIndex >= 0 && cur.hoveredIndex < cur.actions.length) {
+            final act = cur.actions[cur.hoveredIndex];
+            HapticFeedback.mediumImpact();
+            _closeRadialTrackMenu();
+            act.onSelect();
+          } else {
+            _radialMenuNotifier.value = cur.copyWith(hoveredIndex: -1);
+          }
+        },
+        child: AnimatedBuilder(
+          animation: Listenable.merge([_radialOpenCtrl, _radialFloatCtrl]),
+          builder: (context, _) {
+            final openT = Curves.easeOutBack.transform(_radialOpenCtrl.value.clamp(0.0, 1.0));
+            final fadeT = Curves.easeOut.transform(_radialOpenCtrl.value.clamp(0.0, 1.0));
+            final phase = _radialFloatCtrl.value * 2.0 * pi;
+
+            return Stack(
+              children: [
+                // Fondo oscurecido elegante tipo Pinterest
+                Positioned.fill(
+                  child: Container(
+                    color: withA(Colors.black, 0.72 * fadeT),
+                  ),
+                ),
+
+                // Aro sutil donde dejaste presionado el dedo
+                Positioned(
+                  left: state.anchor.dx - 24,
+                  top: state.anchor.dy - 24,
+                  child: IgnorePointer(
+                    child: Transform.scale(
+                      scale: (0.6 + 0.4 * fadeT),
+                      child: Container(
+                        width: 48,
+                        height: 48,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: withA(Colors.white, 0.08 * fadeT),
+                          border: Border.all(
+                            color: withA(Colors.white, 0.32 * fadeT),
+                            width: 1.5,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
+                // Tarjeta flotante superior para saber exactamente que cancion o video elegiste
+                // + etiqueta dinamica que SOLO aparece cuando arrastras el dedo sobre un circulo
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  top: pad.top + 12,
+                  child: IgnorePointer(
+                    child: Opacity(
+                      opacity: fadeT,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(18),
+                            child: BackdropFilter(
+                              filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                                decoration: BoxDecoration(
+                                  color: withA(const Color(0xFF1A1A24), 0.86),
+                                  borderRadius: BorderRadius.circular(18),
+                                  border: Border.all(color: withA(Colors.white, 0.18)),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: withA(Colors.black, 0.40),
+                                      blurRadius: 18,
+                                      offset: const Offset(0, 6),
+                                    ),
+                                  ],
+                                ),
+                                child: Row(
+                                  children: [
+                                    trackThumb,
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            track.title,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 1),
+                                          Text(
+                                            track.isVideo ? '${track.folder} · ${track.ext}' : track.artist,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: withA(Colors.white, 0.70),
+                                              fontSize: 11.5,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 140),
+                            transitionBuilder: (child, anim) => FadeTransition(
+                              opacity: anim,
+                              child: ScaleTransition(
+                                scale: Tween<double>(begin: 0.88, end: 1.0).animate(anim),
+                                child: child,
+                              ),
+                            ),
+                            child: hoveredAction != null
+                                ? Container(
+                                    key: ValueKey<String>(hoveredAction.label),
+                                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                                    decoration: BoxDecoration(
+                                      color: hoveredAction.isDestructive
+                                          ? const Color(0xFFE53935)
+                                          : acc,
+                                      borderRadius: BorderRadius.circular(20),
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: withA(
+                                            hoveredAction.isDestructive
+                                                ? const Color(0xFFE53935)
+                                                : acc,
+                                            0.50,
+                                          ),
+                                          blurRadius: 16,
+                                          offset: const Offset(0, 4),
+                                        ),
+                                      ],
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(hoveredAction.icon, size: 16, color: Colors.white),
+                                        const SizedBox(width: 7),
+                                        Text(
+                                          hoveredAction.label,
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  )
+                                : const SizedBox(key: ValueKey<String>('empty_radial_lbl'), height: 34),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+
+                // Circulitos flotantes con animacion de despliegue y movimiento organico
+                for (int i = 0; i < state.actions.length; i++) ...[
+                  () {
+                    final act = state.actions[i];
+                    final targetPos = state.buttonCenters[i];
+                    final isHovered = state.hoveredIndex == i;
+                    final stagger = ((_radialOpenCtrl.value - i * 0.035) / 0.72).clamp(0.0, 1.0);
+                    final itemT = Curves.easeOutBack.transform(stagger);
+                    final curX = ui.lerpDouble(state.anchor.dx, targetPos.dx, itemT)!;
+                    final curY = ui.lerpDouble(state.anchor.dy, targetPos.dy, itemT)!;
+                    // Movimiento suave tipo burbuja mientras estan abiertos (se detiene en el seleccionado)
+                    final bobX = isHovered ? 0.0 : cos(phase + i * 1.1) * 2.2 * fadeT;
+                    final bobY = isHovered ? 0.0 : sin(phase + i * 1.3) * 3.0 * fadeT;
+                    final btnBg = isHovered
+                        ? (act.isDestructive ? const Color(0xFFE53935) : acc)
+                        : const Color(0xFF2B2B34);
+                    final iconCol = isHovered
+                        ? Colors.white
+                        : (act.iconColor ?? Colors.white);
+                    const double btnSize = 54.0;
+
+                    return Positioned(
+                      left: (curX + bobX) - btnSize / 2.0,
+                      top: (curY + bobY) - btnSize / 2.0,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () {
+                          HapticFeedback.mediumImpact();
+                          _closeRadialTrackMenu();
+                          act.onSelect();
+                        },
+                        child: AnimatedScale(
+                          scale: (isHovered ? 1.24 : (state.hoveredIndex >= 0 ? 0.92 : 1.0)) *
+                              (0.25 + 0.75 * openT.clamp(0.0, 1.15)),
+                          duration: const Duration(milliseconds: 130),
+                          curve: Curves.easeOutCubic,
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 130),
+                            width: btnSize,
+                            height: btnSize,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: btnBg,
+                              border: Border.all(
+                                color: isHovered
+                                    ? withA(Colors.white, 0.85)
+                                    : withA(Colors.white, 0.16),
+                                width: isHovered ? 2.0 : 1.1,
+                              ),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: isHovered
+                                      ? withA(
+                                          act.isDestructive ? const Color(0xFFE53935) : acc,
+                                          0.55,
+                                        )
+                                      : withA(Colors.black, 0.50),
+                                  blurRadius: isHovered ? 22 : 14,
+                                  offset: const Offset(0, 5),
+                                ),
+                              ],
+                            ),
+                            child: Icon(act.icon, color: iconCol, size: 24),
+                          ),
+                        ),
+                      ),
+                    );
+                  }(),
+                ],
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   // --- Menu de opciones por cancion ---
 
   Future<void> _showTrackOptionsSheet(MediaTrack track) async {
@@ -8448,20 +9074,28 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     return ValueListenableBuilder<bool>(
       valueListenable: _sheetOpenNotifier,
       builder: (context, sheetOpen, child) {
-        return PopScope(
-          canPop: !sheetOpen && !_videoFullscreen,
-          onPopInvokedWithResult: (didPop, _) {
-            if (!didPop) {
-              if (_videoFullscreen) {
-                _exitVideoFullscreen();
-              } else if (sheetOpen && _playerPageIndex == 0 && _currentTrack?.isVideo != true) {
-                _returnToPlayerFromLyrics();
-              } else if (sheetOpen) {
-                _closePlayerSheet();
-              }
-            }
+        return ValueListenableBuilder<_RadialMenuState?>(
+          valueListenable: _radialMenuNotifier,
+          builder: (context, radialState, _) {
+            final radialOpen = radialState != null;
+            return PopScope(
+              canPop: !sheetOpen && !_videoFullscreen && !radialOpen,
+              onPopInvokedWithResult: (didPop, _) {
+                if (!didPop) {
+                  if (_radialMenuNotifier.value != null) {
+                    _closeRadialTrackMenu();
+                  } else if (_videoFullscreen) {
+                    _exitVideoFullscreen();
+                  } else if (sheetOpen && _playerPageIndex == 0 && _currentTrack?.isVideo != true) {
+                    _returnToPlayerFromLyrics();
+                  } else if (sheetOpen) {
+                    _closePlayerSheet();
+                  }
+                }
+              },
+              child: child!,
+            );
           },
-          child: child!,
         );
       },
       child: Scaffold(
@@ -8517,6 +9151,15 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                   );
                 },
               ),
+
+            // Menu radial estilo Pinterest (solo reconstruye esta capa al arrastrar el dedo)
+            ValueListenableBuilder<_RadialMenuState?>(
+              valueListenable: _radialMenuNotifier,
+              builder: (context, radialState, _) {
+                if (radialState == null) return const SizedBox.shrink();
+                return _buildRadialTrackMenuOverlay(radialState);
+              },
+            ),
           ],
         ),
       ),
@@ -8928,7 +9571,12 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
 
                           return Padding(
                             padding: const EdgeInsets.only(bottom: 6),
-                            child: Material(
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.translucent,
+                              onLongPressStart: (d) => _openRadialTrackMenu(t, d.globalPosition),
+                              onLongPressMoveUpdate: (d) => _updateRadialTrackMenu(d.globalPosition),
+                              onLongPressEnd: (d) => _endRadialTrackMenu(d.globalPosition),
+                              child: Material(
                               color: isCurrent ? withA(_accent, 0.16) : _surface,
                               borderRadius: BorderRadius.circular(12),
                               child: InkWell(
@@ -8942,7 +9590,6 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                                     _playTrack(t, _onlineResults, openSheet: true);
                                   }
                                 },
-                                onLongPress: () => _showTrackOptionsSheet(t),
                                 child: Padding(
                                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                                   child: Row(
@@ -9099,6 +9746,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                                   ),
                                 ),
                               ),
+                            ),
                             ),
                           );
                         },
@@ -9417,13 +10065,17 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
 
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 6),
-                        child: Material(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.translucent,
+                          onLongPressStart: (d) => _openRadialTrackMenu(t, d.globalPosition),
+                          onLongPressMoveUpdate: (d) => _updateRadialTrackMenu(d.globalPosition),
+                          onLongPressEnd: (d) => _endRadialTrackMenu(d.globalPosition),
+                          child: Material(
                           color: isCurrent ? withA(_accent, 0.16) : _surface,
                           borderRadius: BorderRadius.circular(12),
                           child: InkWell(
                             borderRadius: BorderRadius.circular(12),
                             onTap: () => _playTrack(t, tracks, openSheet: true),
-                            onLongPress: () => _showTrackOptionsSheet(t),
                             child: Padding(
                               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                               child: Row(
@@ -9540,6 +10192,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                               ),
                             ),
                           ),
+                        ),
                         ),
                       );
                     },
@@ -9669,28 +10322,33 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                     padding: EdgeInsets.only(bottom: _bottomScrollClearance),
                     itemBuilder: (_, i) {
                       final t = items[i];
-                      return Card(
-                        color: _surface,
-                        elevation: 0,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                        child: ListTile(
-                          leading: Icon(isVid ? Icons.movie_rounded : Icons.music_note_rounded, color: _accent),
-                          title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: _text, fontSize: 13, fontWeight: FontWeight.w600)),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              IconButton(
-                                icon: Icon(Icons.visibility_rounded, color: _subtext, size: 20),
-                                onPressed: () => _removeFromPrivate(t.path),
-                              ),
-                              IconButton(
-                                icon: const Icon(Icons.delete_outline_rounded, color: Color(0xFFE53935), size: 20),
-                                onPressed: () => _confirmDeleteTrack(t),
-                              ),
-                            ],
+                      return GestureDetector(
+                        behavior: HitTestBehavior.translucent,
+                        onLongPressStart: (d) => _openRadialTrackMenu(t, d.globalPosition),
+                        onLongPressMoveUpdate: (d) => _updateRadialTrackMenu(d.globalPosition),
+                        onLongPressEnd: (d) => _endRadialTrackMenu(d.globalPosition),
+                        child: Card(
+                          color: _surface,
+                          elevation: 0,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                          child: ListTile(
+                            leading: Icon(isVid ? Icons.movie_rounded : Icons.music_note_rounded, color: _accent),
+                            title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: _text, fontSize: 13, fontWeight: FontWeight.w600)),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(
+                                  icon: Icon(Icons.visibility_rounded, color: _subtext, size: 20),
+                                  onPressed: () => _removeFromPrivate(t.path),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.delete_outline_rounded, color: Color(0xFFE53935), size: 20),
+                                  onPressed: () => _confirmDeleteTrack(t),
+                                ),
+                              ],
+                            ),
+                            onTap: () => _playTrack(t, items, openSheet: true),
                           ),
-                          onTap: () => _playTrack(t, items, openSheet: true),
-                          onLongPress: () => _showTrackOptionsSheet(t),
                         ),
                       );
                     },
