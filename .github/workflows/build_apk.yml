@@ -187,10 +187,23 @@ jobs:
                   val url: String,
                   val headers: Map<String, String>
               )
+              private data class ProxyVideoHlsSession(
+                  val masterBytes: ByteArray,
+                  val videoPlaylistBytes: ByteArray,
+                  val audioPlaylistBytes: ByteArray?,
+                  val headers: Map<String, String>,
+                  val videoInit: ProxyHlsSegment?,
+                  val videoSegments: List<ProxyHlsSegment>,
+                  val audioInit: ProxyHlsSegment?,
+                  val audioSegments: List<ProxyHlsSegment>,
+                  val videoCache: ConcurrentHashMap<Int, ByteArray> = ConcurrentHashMap(),
+                  val audioCache: ConcurrentHashMap<Int, ByteArray> = ConcurrentHashMap()
+              )
 
               private val proxyExecutor = Executors.newCachedThreadPool()
               private val proxyTokenSeq = AtomicInteger(0)
               private val proxyHlsSessions = ConcurrentHashMap<String, ProxyHlsSession>()
+              private val proxyVideoHlsSessions = ConcurrentHashMap<String, ProxyVideoHlsSession>()
               private val proxyDirectSessions = ConcurrentHashMap<String, ProxyDirectSession>()
               private val proxyTokenOrder = CopyOnWriteArrayList<String>()
               private var proxyServerSocket: ServerSocket? = null
@@ -1176,6 +1189,7 @@ jobs:
                   while (proxyTokenOrder.size > 8) {
                       val old = proxyTokenOrder.removeAt(0)
                       proxyHlsSessions.remove(old)
+                      proxyVideoHlsSessions.remove(old)
                       proxyDirectSessions.remove(old)
                   }
               }
@@ -1485,6 +1499,12 @@ jobs:
                           return
                       }
 
+                      // 1b) Rutas HLS de Video + Audio: /vhls/<token>/master.m3u8 | video.m3u8 | audio.m3u8 | vinit | ainit | vseg/<idx> | aseg/<idx>
+                      if (rawPath.startsWith("/vhls/")) {
+                          handleVideoHlsProxyRoute(rawPath, out, headOnly)
+                          return
+                      }
+
                       // 2) Rutas directas: /direct/<token>/audio.<ext>
                       if (rawPath.startsWith("/direct/")) {
                           val segs = rawPath.removePrefix("/direct/").split("/")
@@ -1546,7 +1566,710 @@ jobs:
           EOF
           fi
 
-      - name: Configurar puente nativo, OkHttp y recursos
+      - name: Agregar proxy local de video HLS
+        run: |
+          MAIN_ACT=$(find android/app/src/main/kotlin -name "MainActivity.kt" | head -n 1 || true)
+          if [ -n "$MAIN_ACT" ]; then
+            cat << 'EOF' >> "$MAIN_ACT"
+
+              private data class ParsedHlsMedia(
+                  val targetDuration: String,
+                  val mediaSequence: String,
+                  val initSeg: ProxyHlsSegment?,
+                  val segments: List<ProxyHlsSegment>,
+                  val segInfLines: List<String>
+              )
+
+              private fun buildCleanVideoFormat(src: MediaFormat): MediaFormat {
+                  return try {
+                      val mime = src.getString(MediaFormat.KEY_MIME) ?: return src
+                      val w = src.getInteger(MediaFormat.KEY_WIDTH)
+                      val h = src.getInteger(MediaFormat.KEY_HEIGHT)
+                      val clean = MediaFormat.createVideoFormat(mime, w, h)
+                      for (csd in listOf("csd-0", "csd-1", "csd-2")) {
+                          if (src.containsKey(csd)) {
+                              clean.setByteBuffer(csd, src.getByteBuffer(csd))
+                          }
+                      }
+                      if (src.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                          clean.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, src.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+                      }
+                      if (src.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                          try {
+                              clean.setInteger(MediaFormat.KEY_FRAME_RATE, src.getInteger(MediaFormat.KEY_FRAME_RATE))
+                          } catch (_: Exception) {
+                              try {
+                                  clean.setFloat(MediaFormat.KEY_FRAME_RATE, src.getFloat(MediaFormat.KEY_FRAME_RATE))
+                              } catch (_: Exception) {}
+                          }
+                      }
+                      if (src.containsKey(MediaFormat.KEY_ROTATION)) {
+                          clean.setInteger(MediaFormat.KEY_ROTATION, src.getInteger(MediaFormat.KEY_ROTATION))
+                      }
+                      clean
+                  } catch (_: Exception) {
+                      src
+                  }
+              }
+
+              private fun parseHlsMediaPlaylist(playlistText: String, baseUri: URI): ParsedHlsMedia {
+                  var targetDuration = "6"
+                  var mediaSequence = "0"
+                  var initSeg: ProxyHlsSegment? = null
+                  val segments = ArrayList<ProxyHlsSegment>()
+                  val segInfLines = ArrayList<String>()
+                  var pendingInf = "#EXTINF:5.0,"
+                  var pendingRange: String? = null
+                  var lastByteRangeEnd = 0L
+
+                  for (rawLine in playlistText.split("\n")) {
+                      val line = rawLine.trim()
+                      if (line.isEmpty()) continue
+                      if (line.startsWith("#EXT-X-TARGETDURATION:")) {
+                          targetDuration = line.substringAfter("#EXT-X-TARGETDURATION:").trim()
+                      } else if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+                          mediaSequence = line.substringAfter("#EXT-X-MEDIA-SEQUENCE:").trim()
+                      } else if (line.startsWith("#EXT-X-MAP:")) {
+                          val m = Regex("URI=\"([^\"]+)\"").find(line)
+                          if (m != null && m.groupValues[1].isNotEmpty()) {
+                              var initRange: String? = null
+                              val br = Regex("BYTERANGE=\"(\\d+)(?:@(\\d+))?\"").find(line)
+                              if (br != null) {
+                                  val len = br.groupValues[1].toLongOrNull() ?: 0L
+                                  val off = br.groupValues[2].toLongOrNull() ?: 0L
+                                  if (len > 0L) {
+                                      initRange = "bytes=" + off + "-" + (off + len - 1L)
+                                  }
+                              }
+                              initSeg = ProxyHlsSegment(baseUri.resolve(m.groupValues[1]).toString(), initRange)
+                          }
+                      } else if (line.startsWith("#EXTINF:")) {
+                          pendingInf = line
+                      } else if (line.startsWith("#EXT-X-BYTERANGE:")) {
+                          val spec = line.substringAfter("#EXT-X-BYTERANGE:").trim()
+                          val parts = spec.split("@")
+                          val len = parts[0].toLongOrNull() ?: 0L
+                          val off = if (parts.size > 1) (parts[1].toLongOrNull() ?: lastByteRangeEnd) else lastByteRangeEnd
+                          if (len > 0L) {
+                              pendingRange = "bytes=" + off + "-" + (off + len - 1L)
+                              lastByteRangeEnd = off + len
+                          }
+                      } else if (!line.startsWith("#")) {
+                          segments.add(ProxyHlsSegment(baseUri.resolve(line).toString(), pendingRange))
+                          segInfLines.add(pendingInf)
+                          pendingRange = null
+                          pendingInf = "#EXTINF:5.0,"
+                      }
+                  }
+                  return ParsedHlsMedia(targetDuration, mediaSequence, initSeg, segments, segInfLines)
+              }
+
+              private fun selectHlsVideoAndAudioUris(masterText: String): Triple<String?, String?, String?> {
+                  val pLines = masterText.split("\n")
+                  val audioByGroup = HashMap<String, String>()
+                  var bestAudioUri: String? = null
+                  var bestAudioScore = -1
+
+                  for (raw in pLines) {
+                      val line = raw.trim()
+                      if (line.startsWith("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO")) {
+                          val u = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1) ?: continue
+                          val grp = Regex("GROUP-ID=\"([^\"]+)\"").find(line)?.groupValues?.get(1) ?: ""
+                          val lower = line.lowercase()
+                          var score = 10
+                          if (grp == "234" || grp == "140") score += 50
+                          if (line.contains("DEFAULT=YES")) score += 20
+                          if (lower.contains("descriptive") || lower.contains("drc")) score -= 30
+                          if (grp.isNotEmpty() && (!audioByGroup.containsKey(grp) || line.contains("DEFAULT=YES"))) {
+                              audioByGroup[grp] = u
+                          }
+                          if (score >= bestAudioScore) {
+                              bestAudioScore = score
+                              bestAudioUri = u
+                          }
+                      }
+                  }
+
+                  var bestVideoUri: String? = null
+                  var bestVideoGroup: String? = null
+                  var bestVideoRes: String? = null
+                  var bestVideoScore = -999999
+
+                  for (i in pLines.indices) {
+                      val line = pLines[i].trim()
+                      if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                          var nextUri: String? = null
+                          for (j in (i + 1) until pLines.size) {
+                              val nl = pLines[j].trim()
+                              if (nl.isEmpty() || nl.startsWith("#")) continue
+                              nextUri = nl
+                              break
+                          }
+                          if (nextUri == null) continue
+                          val resM = Regex("RESOLUTION=(\\d+)x(\\d+)").find(line)
+                          val height = resM?.groupValues?.get(2)?.toIntOrNull() ?: 360
+                          val resStr = if (resM != null) (resM.groupValues[1] + "x" + resM.groupValues[2]) else "1280x720"
+                          val codecs = (Regex("CODECS=\"([^\"]+)\"").find(line)?.groupValues?.get(1) ?: "").lowercase()
+                          val audioGrp = Regex("AUDIO=\"([^\"]+)\"").find(line)?.groupValues?.get(1)
+
+                          // Priorizar H.264 (avc1) en 720p/480p/360p: 100% compatible con ExoPlayer y MediaMuxer en Android
+                          var score = 0
+                          if (codecs.contains("avc1") || codecs.isEmpty()) score += 500
+                          else if (codecs.contains("hev1") || codecs.contains("hvc1")) score += 120
+                          else if (codecs.contains("av01") || codecs.contains("vp9") || codecs.contains("vp09")) score -= 400
+
+                          score += when {
+                              height in 680..750 -> 300
+                              height in 450..679 -> 240
+                              height in 320..449 -> 180
+                              height in 751..1080 -> 140
+                              else -> 40
+                          }
+                          if (score > bestVideoScore) {
+                              bestVideoScore = score
+                              bestVideoUri = nextUri
+                              bestVideoGroup = audioGrp
+                              bestVideoRes = resStr
+                          }
+                      }
+                  }
+
+                  val chosenAudio = if (bestVideoGroup != null && audioByGroup.containsKey(bestVideoGroup)) {
+                      audioByGroup[bestVideoGroup]
+                  } else {
+                      bestAudioUri
+                  }
+                  return Triple(bestVideoUri, chosenAudio, bestVideoRes)
+              }
+
+              private fun buildLocalMediaM3u8(parsed: ParsedHlsMedia, segBaseUrl: String, initPath: String, segPrefix: String): ByteArray {
+                  val sb = StringBuilder()
+                  sb.append("#EXTM3U\n")
+                  sb.append(if (parsed.initSeg != null) "#EXT-X-VERSION:7\n" else "#EXT-X-VERSION:3\n")
+                  sb.append("#EXT-X-TARGETDURATION:").append(parsed.targetDuration).append("\n")
+                  sb.append("#EXT-X-MEDIA-SEQUENCE:").append(parsed.mediaSequence).append("\n")
+                  sb.append("#EXT-X-PLAYLIST-TYPE:VOD\n")
+                  if (parsed.initSeg != null) {
+                      sb.append("#EXT-X-MAP:URI=\"").append(segBaseUrl).append("/").append(initPath).append("\"\n")
+                  }
+                  for (idx in parsed.segments.indices) {
+                      sb.append(parsed.segInfLines[idx]).append("\n")
+                      sb.append(segBaseUrl).append("/").append(segPrefix).append("/").append(idx).append("\n")
+                  }
+                  sb.append("#EXT-X-ENDLIST\n")
+                  return sb.toString().toByteArray(Charsets.UTF_8)
+              }
+
+              private fun prepareVideoStreamProxy(
+                  rawUrl: String,
+                  headers: Map<String, String>,
+                  isHls: Boolean
+              ): Map<String, Any> {
+                  return try {
+                      val port = ensureLocalProxyStarted()
+                      val token = "v" + proxyTokenSeq.incrementAndGet()
+
+                      if (!isHls) {
+                          proxyDirectSessions[token] = ProxyDirectSession(rawUrl, headers)
+                          registerProxyToken(token)
+                          return mapOf(
+                              "ok" to true,
+                              "localUrl" to ("http://127.0.0.1:" + port + "/direct/" + token + "/video.mp4")
+                          )
+                      }
+
+                      val noCancel = AtomicBoolean(false)
+                      val masterUri = URI(rawUrl)
+                      val masterBytes = fetchBytesOkHttp("vproxy_" + token, rawUrl, headers, noCancel)
+                          ?: return mapOf("ok" to false, "error" to "HLS master")
+                      val masterText = String(masterBytes, Charsets.UTF_8)
+                      if (!masterText.contains("#EXTM3U")) {
+                          return mapOf("ok" to false, "error" to "No M3U8")
+                      }
+
+                      val videoParsed: ParsedHlsMedia
+                      var audioParsed: ParsedHlsMedia? = null
+                      var resStr = "1280x720"
+
+                      if (masterText.contains("#EXT-X-STREAM-INF")) {
+                          val (vidRel, audRel, chosenRes) = selectHlsVideoAndAudioUris(masterText)
+                          if (vidRel == null) return mapOf("ok" to false, "error" to "Sin pista video HLS")
+                          if (chosenRes != null) resStr = chosenRes
+                          val vidUri = masterUri.resolve(vidRel)
+                          val vidBytes = fetchBytesOkHttp("vproxy_" + token, vidUri.toString(), headers, noCancel)
+                              ?: return mapOf("ok" to false, "error" to "HLS video media")
+                          videoParsed = parseHlsMediaPlaylist(String(vidBytes, Charsets.UTF_8), vidUri)
+
+                          if (audRel != null) {
+                              val audUri = masterUri.resolve(audRel)
+                              val audBytes = fetchBytesOkHttp("vproxy_" + token, audUri.toString(), headers, noCancel)
+                              if (audBytes != null) {
+                                  val ap = parseHlsMediaPlaylist(String(audBytes, Charsets.UTF_8), audUri)
+                                  if (ap.segments.isNotEmpty()) audioParsed = ap
+                              }
+                          }
+                      } else {
+                          videoParsed = parseHlsMediaPlaylist(masterText, masterUri)
+                      }
+
+                      if (videoParsed.segments.isEmpty()) {
+                          return mapOf("ok" to false, "error" to "Video HLS vacío")
+                      }
+
+                      val baseUrl = "http://127.0.0.1:" + port + "/vhls/" + token
+                      val videoPlBytes = buildLocalMediaM3u8(videoParsed, baseUrl, "vinit", "vseg")
+                      val audioPlBytes = if (audioParsed != null) {
+                          buildLocalMediaM3u8(audioParsed, baseUrl, "ainit", "aseg")
+                      } else {
+                          null
+                      }
+
+                      val masterOut = StringBuilder()
+                      masterOut.append("#EXTM3U\n#EXT-X-VERSION:7\n")
+                      if (audioPlBytes != null) {
+                          masterOut.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"")
+                              .append(baseUrl).append("/audio.m3u8\"\n")
+                          masterOut.append("#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=")
+                              .append(resStr).append(",AUDIO=\"aud\"\n")
+                      } else {
+                          masterOut.append("#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=")
+                              .append(resStr).append("\n")
+                      }
+                      masterOut.append(baseUrl).append("/video.m3u8\n")
+
+                      val session = ProxyVideoHlsSession(
+                          masterBytes = masterOut.toString().toByteArray(Charsets.UTF_8),
+                          videoPlaylistBytes = videoPlBytes,
+                          audioPlaylistBytes = audioPlBytes,
+                          headers = headers,
+                          videoInit = videoParsed.initSeg,
+                          videoSegments = videoParsed.segments,
+                          audioInit = audioParsed?.initSeg,
+                          audioSegments = audioParsed?.segments ?: emptyList()
+                      )
+                      proxyVideoHlsSessions[token] = session
+                      registerProxyToken(token)
+
+                      // Pre-cargar init y primer segmento de video y audio en paralelo para arranque veloz
+                      proxyExecutor.execute {
+                          session.videoInit?.let { seg ->
+                              fetchHlsPieceWithRetry(token, seg, headers)?.let { session.videoCache[-1] = it }
+                          }
+                      }
+                      proxyExecutor.execute {
+                          fetchHlsPieceWithRetry(token, session.videoSegments[0], headers)?.let { session.videoCache[0] = it }
+                      }
+                      if (session.audioSegments.isNotEmpty()) {
+                          proxyExecutor.execute {
+                              session.audioInit?.let { seg ->
+                                  fetchHlsPieceWithRetry(token, seg, headers)?.let { session.audioCache[-1] = it }
+                              }
+                          }
+                          proxyExecutor.execute {
+                              fetchHlsPieceWithRetry(token, session.audioSegments[0], headers)?.let { session.audioCache[0] = it }
+                          }
+                      }
+
+                      val entryUrl = if (audioPlBytes != null) (baseUrl + "/master.m3u8") else (baseUrl + "/video.m3u8")
+                      mapOf("ok" to true, "localUrl" to entryUrl)
+                  } catch (e: Exception) {
+                      mapOf("ok" to false, "error" to (e.message ?: "vproxy_err"))
+                  }
+              }
+
+              private fun handleVideoHlsProxyRoute(rawPath: String, out: java.io.OutputStream, headOnly: Boolean) {
+                  val segs = rawPath.removePrefix("/vhls/").split("/")
+                  if (segs.size < 2) {
+                      writeSimpleHttpResponse(out, "404 Not Found", "text/plain", ByteArray(0), true)
+                      return
+                  }
+                  val token = segs[0]
+                  val session = proxyVideoHlsSessions[token]
+                  if (session == null) {
+                      writeSimpleHttpResponse(out, "404 Not Found", "text/plain", ByteArray(0), true)
+                      return
+                  }
+                  when (segs[1]) {
+                      "master.m3u8" -> writeSimpleHttpResponse(out, "200 OK", "application/vnd.apple.mpegurl", session.masterBytes, headOnly)
+                      "video.m3u8" -> writeSimpleHttpResponse(out, "200 OK", "application/vnd.apple.mpegurl", session.videoPlaylistBytes, headOnly)
+                      "audio.m3u8" -> {
+                          val ab = session.audioPlaylistBytes
+                          if (ab == null) {
+                              writeSimpleHttpResponse(out, "404 Not Found", "text/plain", ByteArray(0), true)
+                          } else {
+                              writeSimpleHttpResponse(out, "200 OK", "application/vnd.apple.mpegurl", ab, headOnly)
+                          }
+                      }
+                      "vinit" -> {
+                          val init = session.videoInit ?: run {
+                              writeSimpleHttpResponse(out, "404 Not Found", "text/plain", ByteArray(0), true)
+                              return
+                          }
+                          val data = session.videoCache[-1] ?: fetchHlsPieceWithRetry(token, init, session.headers)?.also { session.videoCache[-1] = it }
+                          if (data == null) writeSimpleHttpResponse(out, "502 Bad Gateway", "text/plain", ByteArray(0), true)
+                          else writeSimpleHttpResponse(out, "200 OK", "video/mp4", data, headOnly)
+                      }
+                      "ainit" -> {
+                          val init = session.audioInit ?: run {
+                              writeSimpleHttpResponse(out, "404 Not Found", "text/plain", ByteArray(0), true)
+                              return
+                          }
+                          val data = session.audioCache[-1] ?: fetchHlsPieceWithRetry(token, init, session.headers)?.also { session.audioCache[-1] = it }
+                          if (data == null) writeSimpleHttpResponse(out, "502 Bad Gateway", "text/plain", ByteArray(0), true)
+                          else writeSimpleHttpResponse(out, "200 OK", "audio/mp4", data, headOnly)
+                      }
+                      "vseg", "aseg" -> {
+                          val isVid = (segs[1] == "vseg")
+                          val list = if (isVid) session.videoSegments else session.audioSegments
+                          val cache = if (isVid) session.videoCache else session.audioCache
+                          val idx = segs.getOrNull(2)?.toIntOrNull() ?: -1
+                          if (idx < 0 || idx >= list.size) {
+                              writeSimpleHttpResponse(out, "404 Not Found", "text/plain", ByteArray(0), true)
+                              return
+                          }
+                          val data = cache.remove(idx) ?: fetchHlsPieceWithRetry(token, list[idx], session.headers)
+                          if (data == null) {
+                              writeSimpleHttpResponse(out, "502 Bad Gateway", "text/plain", ByteArray(0), true)
+                              return
+                          }
+                          val nextIdx = idx + 1
+                          if (nextIdx < list.size && !cache.containsKey(nextIdx) && cache.size < 3) {
+                              proxyExecutor.execute {
+                                  fetchHlsPieceWithRetry(token, list[nextIdx], session.headers)?.let { cache[nextIdx] = it }
+                              }
+                          }
+                          val b0 = data[0].toInt() and 0xFF
+                          val mime = when {
+                              data.size >= 188 && b0 == 0x47 -> "video/mp2t"
+                              isVid -> "video/mp4"
+                              else -> "audio/mp4"
+                          }
+                          writeSimpleHttpResponse(out, "200 OK", mime, data, headOnly)
+                      }
+                      else -> writeSimpleHttpResponse(out, "404 Not Found", "text/plain", ByteArray(0), true)
+                  }
+              }
+
+          EOF
+          fi
+
+      - name: Agregar descargador de video HLS MP4
+        run: |
+          MAIN_ACT=$(find android/app/src/main/kotlin -name "MainActivity.kt" | head -n 1 || true)
+          if [ -n "$MAIN_ACT" ]; then
+            cat << 'EOF' >> "$MAIN_ACT"
+
+              // Descarga nativa de Video + Audio HLS segmento a segmento directo a un unico .mp4 con duracion real
+              private fun runNativeHlsVideoDownload(
+                  id: String,
+                  rawUrl: String,
+                  headers: Map<String, String>,
+                  destPath: String,
+                  cancelFlag: AtomicBoolean
+              ): Map<String, Any> {
+                  val destFile = File(destPath)
+                  val vTemp = File(destPath + ".vseg.mp4")
+                  val aTemp = File(destPath + ".aseg.mp4")
+                  val startedMs = System.currentTimeMillis()
+                  val pool = Executors.newFixedThreadPool(3)
+                  var muxer: MediaMuxer? = null
+
+                  try {
+                      emitDownloadProgress(id, -1.0, 0L, 0L, 0L, "Conectando video...")
+                      val masterUri = URI(rawUrl)
+                      val masterBytes = fetchBytesOkHttp(id, rawUrl, headers, cancelFlag)
+                          ?: return mapOf("ok" to false, "error" to "HLS master")
+                      val masterText = String(masterBytes, Charsets.UTF_8)
+                      if (!masterText.contains("#EXTM3U")) {
+                          return mapOf("ok" to false, "error" to "No M3U8")
+                      }
+
+                      val videoParsed: ParsedHlsMedia
+                      var audioParsed: ParsedHlsMedia? = null
+
+                      if (masterText.contains("#EXT-X-STREAM-INF")) {
+                          val (vidRel, audRel, _) = selectHlsVideoAndAudioUris(masterText)
+                          if (vidRel == null) return mapOf("ok" to false, "error" to "Sin pista video")
+                          val vidUri = masterUri.resolve(vidRel)
+                          val vidBytes = fetchBytesOkHttp(id, vidUri.toString(), headers, cancelFlag)
+                              ?: return mapOf("ok" to false, "error" to "HLS video media")
+                          videoParsed = parseHlsMediaPlaylist(String(vidBytes, Charsets.UTF_8), vidUri)
+
+                          if (audRel != null) {
+                              val audUri = masterUri.resolve(audRel)
+                              val audBytes = fetchBytesOkHttp(id, audUri.toString(), headers, cancelFlag)
+                              if (audBytes != null) {
+                                  val ap = parseHlsMediaPlaylist(String(audBytes, Charsets.UTF_8), audUri)
+                                  if (ap.segments.isNotEmpty()) audioParsed = ap
+                              }
+                          }
+                      } else {
+                          videoParsed = parseHlsMediaPlaylist(masterText, masterUri)
+                      }
+
+                      val vSegs = videoParsed.segments
+                      if (vSegs.isEmpty()) return mapOf("ok" to false, "error" to "Video HLS vacío")
+                      val aSegs = audioParsed?.segments ?: emptyList()
+                      val hasSeparateAudio = aSegs.isNotEmpty()
+
+                      emitDownloadProgress(id, 0.02, 0L, 0L, 0L, "Descargando video")
+                      if (destFile.exists()) destFile.delete()
+
+                      var vInitData: ByteArray? = videoParsed.initSeg?.let {
+                          fetchBytesOkHttp(id, it.url, headers, cancelFlag, it.range)
+                      }
+                      var aInitData: ByteArray? = audioParsed?.initSeg?.let {
+                          fetchBytesOkHttp(id, it.url, headers, cancelFlag, it.range)
+                      }
+                      var totalDownloaded = ((vInitData?.size ?: 0) + (aInitData?.size ?: 0)).toLong()
+
+                      fun fetchSegRetry(seg: ProxyHlsSegment): ByteArray? {
+                          for (att in 0 until 3) {
+                              if (cancelFlag.get()) return null
+                              val d = fetchBytesOkHttp(id, seg.url, headers, cancelFlag, seg.range)
+                              if (d != null && d.isNotEmpty()) return d
+                              try { Thread.sleep(200L) } catch (_: Exception) {}
+                          }
+                          return null
+                      }
+
+                      fun writeSegToFile(target: File, initBytes: ByteArray?, segBytes: ByteArray) {
+                          FileOutputStream(target).use { fos ->
+                              if (initBytes != null && !isFtypMp4(segBytes)) {
+                                  fos.write(initBytes)
+                              }
+                              fos.write(segBytes)
+                              fos.flush()
+                          }
+                      }
+
+                      // 1) Bajar el primer segmento de video (y de audio si va separado) para inicializar ambos tracks en MediaMuxer
+                      val firstVBytes = fetchSegRetry(vSegs[0])
+                          ?: return mapOf("ok" to false, "error" to "Video seg 0")
+                      totalDownloaded += firstVBytes.size.toLong()
+                      if (vInitData == null && isFtypMp4(firstVBytes)) {
+                          vInitData = extractMp4InitPrefix(firstVBytes)
+                      }
+                      writeSegToFile(vTemp, vInitData, firstVBytes)
+
+                      var firstABytes: ByteArray? = null
+                      if (hasSeparateAudio) {
+                          firstABytes = fetchSegRetry(aSegs[0])
+                          if (firstABytes != null) {
+                              totalDownloaded += firstABytes.size.toLong()
+                              if (aInitData == null && isFtypMp4(firstABytes)) {
+                                  aInitData = extractMp4InitPrefix(firstABytes)
+                              }
+                              writeSegToFile(aTemp, aInitData, firstABytes)
+                          }
+                      }
+
+                      var cleanVFormat: MediaFormat? = null
+                      var cleanAFormat: MediaFormat? = null
+                      var muxedAudioInVideoSeg = false
+
+                      val probeV = MediaExtractor()
+                      try {
+                          probeV.setDataSource(vTemp.absolutePath)
+                          for (ti in 0 until probeV.trackCount) {
+                              val fmt = probeV.getTrackFormat(ti)
+                              val mime = (fmt.getString(MediaFormat.KEY_MIME) ?: "").lowercase()
+                              if (cleanVFormat == null && mime.startsWith("video/")) {
+                                  cleanVFormat = buildCleanVideoFormat(fmt)
+                              } else if (!hasSeparateAudio && cleanAFormat == null &&
+                                  (mime.startsWith("audio/mp4a") || mime == "audio/mpeg" || mime == "audio/aac")
+                              ) {
+                                  cleanAFormat = buildCleanAudioFormat(fmt)
+                                  muxedAudioInVideoSeg = true
+                              }
+                          }
+                      } finally {
+                          try { probeV.release() } catch (_: Exception) {}
+                      }
+
+                      if (hasSeparateAudio && firstABytes != null) {
+                          val probeA = MediaExtractor()
+                          try {
+                              probeA.setDataSource(aTemp.absolutePath)
+                              for (ti in 0 until probeA.trackCount) {
+                                  val fmt = probeA.getTrackFormat(ti)
+                                  val mime = (fmt.getString(MediaFormat.KEY_MIME) ?: "").lowercase()
+                                  if (mime.startsWith("audio/mp4a") || mime == "audio/mpeg" || mime == "audio/aac") {
+                                      cleanAFormat = buildCleanAudioFormat(fmt)
+                                      break
+                                  }
+                              }
+                          } finally {
+                              try { probeA.release() } catch (_: Exception) {}
+                          }
+                      }
+
+                      if (cleanVFormat == null) {
+                          return mapOf("ok" to false, "error" to "Formato video no soportado")
+                      }
+
+                      val localMuxer = MediaMuxer(destFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                      muxer = localMuxer
+                      val vMuxTrack = localMuxer.addTrack(cleanVFormat)
+                      val aMuxTrack = if (cleanAFormat != null) localMuxer.addTrack(cleanAFormat) else -1
+                      localMuxer.start()
+
+                      val audioSr = try { cleanAFormat?.getInteger(MediaFormat.KEY_SAMPLE_RATE) ?: 44100 } catch (_: Exception) { 44100 }
+                      val aFrameDurUs = if (audioSr > 0) (1024L * 1000000L) / audioSr.toLong() else 23220L
+                      val vFrameDurUs = 33333L
+
+                      val byteBuf = ByteBuffer.allocate(1024 * 1024)
+                      val bufInfo = MediaCodec.BufferInfo()
+                      var vSegStartUs = 0L
+                      var vLastPtsUs = -1L
+                      var aSegStartUs = 0L
+                      var aLastPtsUs = -1L
+                      var totalVideoSamples = 0
+
+                      fun pumpTrackFromFile(file: File, isVideoTrack: Boolean) {
+                          val muxTrack = if (isVideoTrack) vMuxTrack else aMuxTrack
+                          if (muxTrack < 0) return
+                          val ext = MediaExtractor()
+                          try {
+                              ext.setDataSource(file.absolutePath)
+                              var selIdx = -1
+                              for (ti in 0 until ext.trackCount) {
+                                  val mime = (ext.getTrackFormat(ti).getString(MediaFormat.KEY_MIME) ?: "").lowercase()
+                                  if (isVideoTrack && mime.startsWith("video/")) {
+                                      selIdx = ti; break
+                                  } else if (!isVideoTrack && (mime.startsWith("audio/mp4a") || mime == "audio/mpeg" || mime == "audio/aac")) {
+                                      selIdx = ti; break
+                                  }
+                              }
+                              if (selIdx < 0) return
+                              ext.selectTrack(selIdx)
+
+                              val defaultStep = if (isVideoTrack) vFrameDurUs else aFrameDurUs
+                              var firstRawPts = -1L
+                              var segCount = 0
+                              while (segCount < 30000) {
+                                  byteBuf.clear()
+                                  val sz = ext.readSampleData(byteBuf, 0)
+                                  if (sz < 0) break
+                                  if (sz > 0) {
+                                      val rawPts = ext.sampleTime
+                                      if (firstRawPts < 0L) firstRawPts = if (rawPts >= 0L) rawPts else 0L
+                                      val relPts = if (rawPts >= firstRawPts) (rawPts - firstRawPts) else (segCount.toLong() * defaultStep)
+                                      val segBase = if (isVideoTrack) vSegStartUs else aSegStartUs
+                                      val prevPts = if (isVideoTrack) vLastPtsUs else aLastPtsUs
+                                      var pts = segBase + relPts
+                                      if (prevPts >= 0L && pts <= prevPts) {
+                                          pts = prevPts + (if (isVideoTrack) 1000L else defaultStep)
+                                      }
+                                      bufInfo.offset = 0
+                                      bufInfo.size = sz
+                                      bufInfo.presentationTimeUs = pts
+                                      bufInfo.flags = if ((ext.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                                          MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                      } else {
+                                          0
+                                      }
+                                      localMuxer.writeSampleData(muxTrack, byteBuf, bufInfo)
+                                      if (isVideoTrack) {
+                                          vLastPtsUs = pts
+                                          totalVideoSamples++
+                                      } else {
+                                          aLastPtsUs = pts
+                                      }
+                                      segCount++
+                                  }
+                                  if (!ext.advance()) break
+                              }
+                              if (isVideoTrack && vLastPtsUs >= 0L) {
+                                  vSegStartUs = vLastPtsUs + defaultStep
+                              } else if (!isVideoTrack && aLastPtsUs >= 0L) {
+                                  aSegStartUs = aLastPtsUs + defaultStep
+                              }
+                          } finally {
+                              try { ext.release() } catch (_: Exception) {}
+                          }
+                      }
+
+                      // Escribir segmento 0
+                      pumpTrackFromFile(vTemp, true)
+                      if (muxedAudioInVideoSeg) {
+                          pumpTrackFromFile(vTemp, false)
+                      } else if (hasSeparateAudio && firstABytes != null) {
+                          pumpTrackFromFile(aTemp, false)
+                      }
+
+                      val totalSteps = maxOf(vSegs.size, aSegs.size)
+                      val batchSize = 2
+                      var idx = 1
+                      while (idx < totalSteps) {
+                          if (cancelFlag.get()) return mapOf("ok" to false, "error" to "Cancelada")
+                          val end = min(idx + batchSize, totalSteps)
+                          val vFutures = ArrayList<Future<ByteArray?>?>()
+                          val aFutures = ArrayList<Future<ByteArray?>?>()
+
+                          for (k in idx until end) {
+                              vFutures.add(if (k < vSegs.size) pool.submit(Callable<ByteArray?> { fetchSegRetry(vSegs[k]) }) else null)
+                              aFutures.add(if (hasSeparateAudio && k < aSegs.size) pool.submit(Callable<ByteArray?> { fetchSegRetry(aSegs[k]) }) else null)
+                          }
+
+                          for (b in 0 until (end - idx)) {
+                              val vf = vFutures[b]
+                              if (vf != null) {
+                                  val vb = try { vf.get(22, TimeUnit.SECONDS) } catch (_: Exception) { null }
+                                  if (vb == null || vb.isEmpty()) {
+                                      cancelAllCalls(id)
+                                      return mapOf("ok" to false, "error" to "Segmento video HLS")
+                                  }
+                                  totalDownloaded += vb.size.toLong()
+                                  writeSegToFile(vTemp, vInitData, vb)
+                                  pumpTrackFromFile(vTemp, true)
+                                  if (muxedAudioInVideoSeg) {
+                                      pumpTrackFromFile(vTemp, false)
+                                  }
+                              }
+                              val af = aFutures[b]
+                              if (af != null) {
+                                  val ab = try { af.get(22, TimeUnit.SECONDS) } catch (_: Exception) { null }
+                                  if (ab != null && ab.isNotEmpty()) {
+                                      totalDownloaded += ab.size.toLong()
+                                      writeSegToFile(aTemp, aInitData, ab)
+                                      pumpTrackFromFile(aTemp, false)
+                                  }
+                              }
+                          }
+
+                          val elapsedSec = ((System.currentTimeMillis() - startedMs).coerceAtLeast(300L)) / 1000.0
+                          val spd = (totalDownloaded / elapsedSec).toLong()
+                          val estTotal = if (end > 0) (totalDownloaded * totalSteps / end) else 0L
+                          val prog = (end.toDouble() / totalSteps.toDouble()).coerceIn(0.04, 0.95)
+                          emitDownloadProgress(id, prog, totalDownloaded, estTotal, spd, "Descargando video")
+                          idx = end
+                      }
+
+                      emitDownloadProgress(id, 0.96, totalDownloaded, totalDownloaded, 0L, "Finalizando...")
+                      localMuxer.stop()
+                      localMuxer.release()
+                      muxer = null
+
+                      if (totalVideoSamples < 10 || !destFile.exists() || destFile.length() < 16384L) {
+                          try { destFile.delete() } catch (_: Exception) {}
+                          return mapOf("ok" to false, "error" to "Video HLS vacío")
+                      }
+                      return mapOf("ok" to true, "ext" to "mp4", "bytes" to destFile.length())
+                  } catch (e: Exception) {
+                      try { destFile.delete() } catch (_: Exception) {}
+                      return mapOf("ok" to false, "error" to (e.message ?: "Error video HLS"))
+                  } finally {
+                      pool.shutdownNow()
+                      try { muxer?.release() } catch (_: Exception) {}
+                      try { if (vTemp.exists()) vTemp.delete() } catch (_: Exception) {}
+                      try { if (aTemp.exists()) aTemp.delete() } catch (_: Exception) {}
+                  }
+              }
+          EOF
+          fi
+
+      - name: Configurar puente nativo MethodChannel
         run: |
           MAIN_ACT=$(find android/app/src/main/kotlin -name "MainActivity.kt" | head -n 1 || true)
           if [ -n "$MAIN_ACT" ]; then
@@ -1709,6 +2432,121 @@ jobs:
                                       mapOf("ok" to false, "error" to (t.message ?: "proxy_err"))
                                   }
                                   mainHandler.post { result.success(out) }
+                              }
+                          }
+                          "prepareVideoStreamProxy" -> {
+                              val url = call.argument<String>("url") ?: ""
+                              val isHls = call.argument<Boolean>("isHls") ?: false
+                              val rawHeaders = call.argument<Map<String, Any>>("headers") ?: emptyMap()
+                              val headers = HashMap<String, String>()
+                              for ((k, v) in rawHeaders) {
+                                  headers[k] = v.toString()
+                              }
+                              proxyExecutor.execute {
+                                  val out = try {
+                                      prepareVideoStreamProxy(url, headers, isHls)
+                                  } catch (t: Throwable) {
+                                      mapOf("ok" to false, "error" to (t.message ?: "vproxy_err"))
+                                  }
+                                  mainHandler.post { result.success(out) }
+                              }
+                          }
+                          "downloadHlsVideoNative" -> {
+                              val dlId = call.argument<String>("id") ?: ""
+                              val url = call.argument<String>("url") ?: ""
+                              val destPath = call.argument<String>("destPath") ?: ""
+                              val rawHeaders = call.argument<Map<String, Any>>("headers") ?: emptyMap()
+                              val headers = HashMap<String, String>()
+                              for ((k, v) in rawHeaders) {
+                                  headers[k] = v.toString()
+                              }
+                              val flag = AtomicBoolean(false)
+                              cancelFlags[dlId] = flag
+                              acquireDownloadWakeLock()
+                              dlExecutor.execute {
+                                  val out = try {
+                                      runNativeHlsVideoDownload(dlId, url, headers, destPath, flag)
+                                  } catch (t: Throwable) {
+                                      mapOf("ok" to false, "error" to (t.message ?: "Error video HLS"))
+                                  } finally {
+                                      releaseDownloadWakeLock()
+                                      cancelFlags.remove(dlId)
+                                      activeCallsById.remove(dlId)
+                                  }
+                                  mainHandler.post { result.success(out) }
+                              }
+                          }
+                          "saveVideoToMovies" -> {
+                              try {
+                                  val srcPath = call.argument<String>("srcPath") ?: ""
+                                  val fileName = call.argument<String>("fileName") ?: "video.mp4"
+                                  val mime = call.argument<String>("mime") ?: "video/mp4"
+                                  val title = call.argument<String>("title") ?: fileName
+                                  val srcFile = File(srcPath)
+                                  if (!srcFile.exists() || srcFile.length() < 4096L) {
+                                      result.error("NO_SRC", "Video temporal vacío", null)
+                                  } else {
+                                      var savedPath: String? = null
+                                      try {
+                                          val pubDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "relaxPlayer")
+                                          if (!pubDir.exists()) pubDir.mkdirs()
+                                          val dest = File(pubDir, fileName)
+                                          srcFile.inputStream().use { inp ->
+                                              dest.outputStream().use { out ->
+                                                  inp.copyTo(out)
+                                              }
+                                          }
+                                          if (dest.exists() && dest.length() > 4096L) {
+                                              savedPath = dest.absolutePath
+                                              MediaScannerConnection.scanFile(this, arrayOf(dest.absolutePath), arrayOf(mime), null)
+                                          }
+                                      } catch (_: Exception) {
+                                          savedPath = null
+                                      }
+
+                                      if (savedPath == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                          val resolver = contentResolver
+                                          val relPath = Environment.DIRECTORY_MOVIES + "/relaxPlayer/"
+                                          val values = ContentValues().apply {
+                                              put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                                              put(MediaStore.Video.Media.MIME_TYPE, mime)
+                                              put(MediaStore.Video.Media.TITLE, title)
+                                              put(MediaStore.Video.Media.RELATIVE_PATH, relPath)
+                                              put(MediaStore.Video.Media.IS_PENDING, 1)
+                                          }
+                                          val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                                          if (uri != null) {
+                                              try {
+                                                  resolver.openOutputStream(uri)?.use { out ->
+                                                      srcFile.inputStream().use { inp ->
+                                                          inp.copyTo(out)
+                                                      }
+                                                  }
+                                                  val doneVals = ContentValues().apply {
+                                                      put(MediaStore.Video.Media.IS_PENDING, 0)
+                                                  }
+                                                  resolver.update(uri, doneVals, null, null)
+                                                  resolver.query(uri, arrayOf(MediaStore.Video.Media.DATA), null, null, null)?.use { cursor ->
+                                                      if (cursor.moveToFirst()) {
+                                                          val idx = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
+                                                          if (idx >= 0) {
+                                                              val p = cursor.getString(idx)
+                                                              if (!p.isNullOrEmpty()) savedPath = p
+                                                          }
+                                                      }
+                                                  }
+                                                  if (savedPath == null) {
+                                                      savedPath = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "relaxPlayer/" + fileName).absolutePath
+                                                  }
+                                              } catch (_: Exception) {
+                                                  try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                                              }
+                                          }
+                                      }
+                                      result.success(savedPath ?: "")
+                                  }
+                              } catch (_: Exception) {
+                                  result.success("")
                               }
                           }
                           "cancelDownload" -> {
@@ -1910,6 +2748,7 @@ jobs:
                   }
                   activeCallsById.clear()
                   proxyHlsSessions.clear()
+                  proxyVideoHlsSessions.clear()
                   proxyDirectSessions.clear()
                   try { proxyServerSocket?.close() } catch (_: Exception) {}
                   proxyServerSocket = null
@@ -1940,6 +2779,8 @@ jobs:
             echo "MainActivity.kt actualizado en $MAIN_ACT"
           fi
 
+      - name: Configurar OkHttp, Gradle y recursos
+        run: |
           # Agregar OkHttp 4.12 (HTTP/2 nativo + cancelacion instantanea para descargas ultra estables)
           if [ -f android/app/build.gradle.kts ]; then
             cat << 'EOF' >> android/app/build.gradle.kts
