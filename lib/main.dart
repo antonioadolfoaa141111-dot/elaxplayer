@@ -259,6 +259,69 @@ class SystemVolumeBridge {
     } catch (_) {}
     return null;
   }
+
+  static Future<String?> prepareVideoStreamProxy({
+    required String url,
+    required Map<String, String> headers,
+    required bool isHls,
+  }) async {
+    if (!Platform.isAndroid || url.isEmpty) return null;
+    try {
+      final res = await _channel.invokeMethod<dynamic>('prepareVideoStreamProxy', {
+        'url': url,
+        'headers': headers,
+        'isHls': isHls,
+      }).timeout(const Duration(seconds: 10), onTimeout: () => null);
+      if (res is Map && res['ok'] == true) {
+        final localUrl = res['localUrl']?.toString() ?? '';
+        if (localUrl.startsWith('http://127.0.0.1:')) return localUrl;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<Map<String, dynamic>> downloadHlsVideoNative({
+    required String id,
+    required String url,
+    required Map<String, String> headers,
+    required String destPath,
+  }) async {
+    if (!Platform.isAndroid) return const {'ok': false, 'error': 'no_android'};
+    try {
+      final res = await _channel.invokeMethod<dynamic>('downloadHlsVideoNative', {
+        'id': id,
+        'url': url,
+        'headers': headers,
+        'destPath': destPath,
+      }).timeout(const Duration(seconds: 180), onTimeout: () {
+        unawaited(cancelDownload(id));
+        return const {'ok': false, 'error': 'Tiempo límite video'};
+      });
+      if (res is Map) return Map<String, dynamic>.from(res);
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    }
+    return const {'ok': false, 'error': 'native_vhls_err'};
+  }
+
+  static Future<String?> saveVideoToMovies({
+    required String srcPath,
+    required String fileName,
+    required String mime,
+    required String title,
+  }) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final res = await _channel.invokeMethod<String>('saveVideoToMovies', {
+        'srcPath': srcPath,
+        'fileName': fileName,
+        'mime': mime,
+        'title': title,
+      }).timeout(const Duration(seconds: 35), onTimeout: () => null);
+      if (res != null && res.isNotEmpty) return res;
+    } catch (_) {}
+    return null;
+  }
 }
 
 class _OnlineStreamCandidate {
@@ -1754,6 +1817,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   late final AnimationController _sheetController;
   late final AnimationController _vinylController;
   late final PageController _playerPageCtrl;
+  late final PageController _tabPageCtrl;
   int _playerPageIndex = 1; // 0: Letras pantalla completa (deslizando a la derecha), 1: Reproductor
   bool _showRemainingTime = true;
   int _lyricsManualScrollUntilMs = 0;
@@ -1785,8 +1849,12 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   Map<String, MediaTrack> _savedOnlineTracks = {};
   final Map<String, List<_OnlineStreamCandidate>> _streamCandidatesCache = {};
   final Map<String, int> _streamUrlExpMs = {};
+  final Map<String, List<_OnlineStreamCandidate>> _videoCandidatesCache = {};
+  final Map<String, int> _videoUrlExpMs = {};
+  bool _onlineVideoMode = false;
   bool _searchingOnline = false;
   bool _loadingOnlineTrack = false;
+  bool _loadingOnlineVideo = false;
   String? _onlineError;
   String? _lastOnlineDetail;
   String? _ytVisitorData;
@@ -1845,6 +1913,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   final Map<String, String> _dlIdToTrackPath = {};
   final Set<String> _cancelledDownloads = {};
   Map<String, String> _downloadedOnlineIds = {};
+  Map<String, String> _downloadedOnlineVideoIds = {};
 
   void _setDownloadState(String path, _DownloadJobState? state) {
     final next = Map<String, _DownloadJobState>.from(_downloadingProgressNotifier.value);
@@ -1893,6 +1962,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   final ValueNotifier<bool> _sheetOpenNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<bool> _sheetFullNotifier = ValueNotifier<bool>(false);
   String _extDownloadsDir = '';
+  String _extVideosDir = '';
 
   StreamSubscription<bool>? _playingSub;
   final Random _rng = Random();
@@ -1927,6 +1997,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       duration: const Duration(seconds: 14),
     );
     _playerPageCtrl = PageController(initialPage: 1);
+    _tabPageCtrl = PageController(initialPage: 0);
     _initEverything();
   }
 
@@ -1952,6 +2023,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         final ext = await getExternalStorageDirectory();
         if (ext != null) {
           _extDownloadsDir = '${ext.path}/Music';
+          _extVideosDir = '${ext.path}/Movies';
         }
       } catch (_) {}
     }
@@ -2178,6 +2250,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     final eqGainsRaw = prefs.getString('eq_gains');
     final countsRaw = prefs.getString('track_play_counts');
     final downloadedRaw = prefs.getString('downloaded_online_ids');
+    final downloadedVideoRaw = prefs.getString('downloaded_online_video_ids');
 
     Map<String, List<String>> parsedPl = {};
     if (plRaw != null) {
@@ -2252,6 +2325,19 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       } catch (_) {}
     }
 
+    Map<String, String> parsedDownloadedVideos = {};
+    if (downloadedVideoRaw != null) {
+      try {
+        final decoded = jsonDecode(downloadedVideoRaw) as Map<String, dynamic>;
+        for (final entry in decoded.entries) {
+          final p = entry.value.toString();
+          if (p.isNotEmpty && File(p).existsSync()) {
+            parsedDownloadedVideos[entry.key] = p;
+          }
+        }
+      } catch (_) {}
+    }
+
     final autoPause = prefs.getBool('auto_pause_disconnect') ?? true;
     final crossfade = prefs.getInt('crossfade_seconds') ?? 4;
     _audioHandler.autoPauseOnDisconnect = autoPause;
@@ -2279,6 +2365,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       _customLyrics = parsedLyrics;
       _recentOnlineSearches = recentOnline;
       _downloadedOnlineIds = parsedDownloaded;
+      _downloadedOnlineVideoIds = parsedDownloadedVideos;
     });
   }
 
@@ -2306,6 +2393,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     await prefs.setString('custom_lyrics', jsonEncode(_customLyrics));
     await prefs.setStringList('recent_online_searches', _recentOnlineSearches);
     await prefs.setString('downloaded_online_ids', jsonEncode(_downloadedOnlineIds));
+    await prefs.setString('downloaded_online_video_ids', jsonEncode(_downloadedOnlineVideoIds));
   }
 
   Future<void> _saveDailyStatsOnly() async {
@@ -2436,6 +2524,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     _sheetController.dispose();
     _vinylController.dispose();
     _playerPageCtrl.dispose();
+    _tabPageCtrl.dispose();
     _draggingSeekNotifier.dispose();
     _sheetOpenNotifier.dispose();
     _sheetFullNotifier.dispose();
@@ -4960,6 +5049,523 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     }
   }
 
+
+  MediaTrack _asOnlineVideoTrack(MediaTrack t) {
+    return MediaTrack(
+      path: t.path,
+      title: t.title,
+      artist: t.artist,
+      folder: t.folder,
+      ext: 'VIDEO',
+      isVideo: true,
+      modifiedMs: t.modifiedMs,
+      coverPath: t.coverPath,
+      metadataLoaded: true,
+      isOnline: true,
+      onlineVideoId: t.onlineVideoId,
+      remoteArtUrl: t.remoteArtUrl,
+      durationMs: t.durationMs,
+    );
+  }
+
+  bool _isOnlineVideoDownloaded(MediaTrack track) {
+    final vid = track.onlineVideoId;
+    if (vid == null || vid.isEmpty) return false;
+    final p = _downloadedOnlineVideoIds[vid];
+    return p != null && File(p).existsSync();
+  }
+
+  Future<Directory> _resolveVideoDownloadDirectory() async {
+    Future<Directory?> tryWritable(String dirPath) async {
+      if (dirPath.isEmpty) return null;
+      try {
+        final d = Directory(dirPath);
+        if (!await d.exists()) {
+          await d.create(recursive: true);
+        }
+        final probe = File('${d.path}/.rw_vprobe_${DateTime.now().millisecondsSinceEpoch}');
+        await probe.writeAsString('ok');
+        await probe.delete();
+        return d;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    if (Platform.isAndroid) {
+      final d1 = await tryWritable('/storage/emulated/0/Movies/relaxPlayer');
+      if (d1 != null) return d1;
+      final d2 = await tryWritable('/storage/emulated/0/Download/relaxPlayer');
+      if (d2 != null) return d2;
+      if (_extVideosDir.isNotEmpty) {
+        final d3 = await tryWritable(_extVideosDir);
+        if (d3 != null) return d3;
+      }
+    }
+
+    final fallback = Directory('$_docsDir/videos');
+    if (!await fallback.exists()) {
+      await fallback.create(recursive: true);
+    }
+    return fallback;
+  }
+
+  Future<List<_OnlineStreamCandidate>> _resolveOnlineVideoCandidates(
+    MediaTrack track, {
+    bool forceFresh = false,
+  }) async {
+    final vid = track.onlineVideoId;
+    if (vid == null || vid.isEmpty) return [];
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!forceFresh) {
+      final cached = _videoCandidatesCache[vid];
+      final exp = _videoUrlExpMs[vid] ?? 0;
+      if (cached != null && cached.isNotEmpty && now < exp) {
+        return cached;
+      }
+    }
+
+    final vd = _ytVisitorData ??
+        await _ensureVisitorData().timeout(
+          const Duration(milliseconds: 1400),
+          onTimeout: () => null,
+        );
+
+    final results = await Future.wait([
+      _fetchInnertubeStreams(
+        videoId: vid,
+        clientName: 'IOS',
+        clientVersion: '20.10.4',
+        clientIdHeader: '5',
+        userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+        extraClientFields: const {
+          'deviceMake': 'Apple',
+          'deviceModel': 'iPhone16,2',
+          'osName': 'iPhone',
+          'osVersion': '18.3.2.22D82',
+        },
+        visitorData: vd,
+        timeout: const Duration(milliseconds: 4500),
+      ),
+      _fetchInnertubeStreams(
+        videoId: vid,
+        clientName: 'VISIONOS',
+        clientVersion: '0.1',
+        clientIdHeader: '101',
+        userAgent:
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
+        extraClientFields: const {
+          'deviceMake': 'Apple',
+          'deviceModel': 'RealityDevice14,1',
+          'osName': 'visionOS',
+          'osVersion': '1.3.21O771',
+        },
+        visitorData: vd,
+        timeout: const Duration(milliseconds: 4500),
+      ),
+      _fetchInnertubeStreams(
+        videoId: vid,
+        clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+        clientVersion: '2.0',
+        clientIdHeader: '85',
+        userAgent:
+            'Mozilla/5.0 (PlayStation; PlayStation 4/12.02) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15',
+        extraClientFields: const {},
+        extraContext: const {
+          'thirdParty': {'embedUrl': 'https://www.youtube.com/'},
+        },
+        visitorData: vd,
+        timeout: const Duration(milliseconds: 4500),
+      ),
+    ]);
+
+    final hlsList = <_OnlineStreamCandidate>[];
+    final muxedList = <_OnlineStreamCandidate>[];
+    for (final list in results) {
+      for (final c in list) {
+        if (c.isHls) {
+          if (!hlsList.any((x) => x.url == c.url)) hlsList.add(c);
+        } else if (c.sourceLabel.contains('muxed')) {
+          if (!muxedList.any((x) => x.url == c.url)) muxedList.add(c);
+        }
+      }
+    }
+
+    // Priorizar HLS (H.264 720p + audio via proxy local /vhls/ y remux a .mp4 con duracion real)
+    final probeTargets = <_OnlineStreamCandidate>[
+      ...hlsList.take(2),
+      ...muxedList.take(2),
+    ];
+
+    if (probeTargets.isNotEmpty) {
+      final checks = await Future.wait(
+        probeTargets.map((c) => _probeStreamCandidate(c, checkTail: false)),
+      );
+      final verified = <_OnlineStreamCandidate>[];
+      for (int i = 0; i < probeTargets.length; i++) {
+        if (checks[i]) verified.add(probeTargets[i]);
+      }
+      if (verified.isNotEmpty) {
+        _videoCandidatesCache[vid] = verified;
+        _videoUrlExpMs[vid] = now + (45 * 60 * 1000);
+        return verified;
+      }
+    }
+
+    // Respaldo con streams muxed de youtube_explode_dart
+    try {
+      final manifest = await _ytClient.videos.streamsClient
+          .getManifest(vid)
+          .timeout(const Duration(seconds: 7));
+      final muxed = manifest.muxed.toList()
+        ..sort((a, b) => b.bitrate.compareTo(a.bitrate));
+      final expCands = muxed
+          .take(2)
+          .map((s) => _OnlineStreamCandidate(
+                url: s.url.toString(),
+                headers: const {},
+                sourceLabel: 'explode-muxed',
+                contentLength: s.size.totalBytes > 0 ? s.size.totalBytes : null,
+                itag: s.tag.toString(),
+              ))
+          .toList();
+      final verified = await _probeWorkingList(expCands, checkTail: false);
+      if (verified.isNotEmpty) {
+        _videoCandidatesCache[vid] = verified;
+        _videoUrlExpMs[vid] = now + (45 * 60 * 1000);
+        return verified;
+      }
+    } catch (_) {}
+
+    return [];
+  }
+
+  Future<void> _showOnlineDownloadOptionsSheet(MediaTrack track) async {
+    if (!track.isOnline) return;
+    if (_downloadingProgress.containsKey(track.path)) {
+      _cancelActiveDownload(track.path);
+      return;
+    }
+
+    final audioDone = _isOnlineTrackDownloaded(track);
+    final videoDone = _isOnlineVideoDownloaded(track);
+    final acc = _accent;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => ClipRRect(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(26)),
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 22),
+            decoration: BoxDecoration(
+              color: withA(_surface, widget.darkMode ? 0.93 : 0.96),
+              borderRadius: const BorderRadius.vertical(top: Radius.circular(26)),
+              border: Border(
+                top: BorderSide(color: withA(Colors.white, widget.darkMode ? 0.20 : 0.85)),
+              ),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 40,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 12),
+                  decoration: BoxDecoration(
+                    color: withA(_text, 0.25),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                Text(
+                  '¿Cómo quieres descargarlo?',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: _text),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  track.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, color: _subtext),
+                ),
+                const SizedBox(height: 14),
+                Material(
+                  color: _surfaceAlt,
+                  borderRadius: BorderRadius.circular(16),
+                  child: ListTile(
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                    leading: Container(
+                      width: 42,
+                      height: 42,
+                      decoration: BoxDecoration(
+                        color: withA(acc, 0.18),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Icon(
+                        audioDone ? Icons.download_done_rounded : Icons.music_note_rounded,
+                        color: acc,
+                      ),
+                    ),
+                    title: Text(
+                      audioDone ? 'Audio ya descargado' : 'Descargar solo audio',
+                      style: TextStyle(color: _text, fontWeight: FontWeight.w600, fontSize: 14),
+                    ),
+                    subtitle: Text(
+                      'Se guarda en Música (.m4a con portada)',
+                      style: TextStyle(color: _subtext, fontSize: 11.5),
+                    ),
+                    trailing: Icon(Icons.chevron_right_rounded, color: _subtext),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _downloadOnlineTrack(track);
+                    },
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Material(
+                  color: _surfaceAlt,
+                  borderRadius: BorderRadius.circular(16),
+                  child: ListTile(
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                    leading: Container(
+                      width: 42,
+                      height: 42,
+                      decoration: BoxDecoration(
+                        color: withA(acc, 0.18),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Icon(
+                        videoDone ? Icons.download_done_rounded : Icons.videocam_rounded,
+                        color: acc,
+                      ),
+                    ),
+                    title: Text(
+                      videoDone ? 'Video ya descargado' : 'Descargar video',
+                      style: TextStyle(color: _text, fontWeight: FontWeight.w600, fontSize: 14),
+                    ),
+                    subtitle: Text(
+                      'Se guarda en la sección Videos (.mp4 con audio)',
+                      style: TextStyle(color: _subtext, fontSize: 11.5),
+                    ),
+                    trailing: Icon(Icons.chevron_right_rounded, color: _subtext),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _downloadOnlineVideoTrack(track);
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _downloadOnlineVideoTrack(MediaTrack track) async {
+    if (!track.isOnline) return;
+    final vid = track.onlineVideoId;
+    if (vid == null || vid.isEmpty) return;
+
+    if (_downloadingProgress.containsKey(track.path)) {
+      _cancelActiveDownload(track.path);
+      return;
+    }
+    if (_isOnlineVideoDownloaded(track)) {
+      _showSnack('Este video ya está descargado en Videos.');
+      return;
+    }
+
+    _cancelBackgroundPrecache();
+
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final dlId = 'dlv_${vid}_$ts';
+    _dlIdToTrackPath[dlId] = track.path;
+    _cancelledDownloads.remove(dlId);
+    _setDownloadState(
+      track.path,
+      _DownloadJobState(downloadId: dlId, progress: -1.0, stage: 'Preparando video...'),
+    );
+    _showSnack('Descargando video "${track.title}"...');
+
+    final workBase = '${_cacheDir.isNotEmpty ? _cacheDir : _docsDir}/dl_vid_${vid}_$ts';
+    File? workFile;
+    final diagLog = <String>[];
+
+    bool isCancelled() => _cancelledDownloads.contains(dlId);
+
+    void setStage(String stage) {
+      if (!mounted || isCancelled()) return;
+      _setDownloadState(
+        track.path,
+        _DownloadJobState(downloadId: dlId, progress: -1.0, stage: stage),
+      );
+    }
+
+    try {
+      final artistClean = track.artist.trim();
+      final titleClean = track.title.trim();
+      final baseName = _sanitizeFileName(titleClean);
+
+      setStage('Buscando video...');
+      final videoCands = await _resolveOnlineVideoCandidates(track);
+      if (isCancelled()) return;
+
+      final hlsCands = videoCands.where((c) => c.isHls).toList();
+      final muxedCands = videoCands.where((c) => !c.isHls).toList();
+      bool ok = false;
+
+      // 1) HLS Video + Audio nativo directo a .mp4 estándar con duración real
+      if (Platform.isAndroid && hlsCands.isNotEmpty) {
+        for (final cand in hlsCands.take(2)) {
+          if (isCancelled()) return;
+          setStage('Conectando video...');
+          final pf = File('$workBase.mp4');
+          workFile = pf;
+          final res = await SystemVolumeBridge.downloadHlsVideoNative(
+            id: dlId,
+            url: cand.url,
+            headers: cand.headers,
+            destPath: pf.path,
+          );
+          if (isCancelled()) return;
+          if (res['ok'] == true && await pf.exists() && await pf.length() > 16384) {
+            ok = true;
+            break;
+          }
+          diagLog.add('VHLS:${res['error'] ?? 'fail'}');
+          try {
+            if (await pf.exists()) await pf.delete();
+          } catch (_) {}
+        }
+      }
+
+      // 2) Respaldo directo con stream muxed .mp4
+      if (!ok && !isCancelled() && muxedCands.isNotEmpty) {
+        for (final cand in muxedCands.take(2)) {
+          if (isCancelled()) return;
+          setStage('Probando video...');
+          final pf = File('$workBase.mp4');
+          workFile = pf;
+          if (Platform.isAndroid) {
+            final uri = Uri.tryParse(cand.url);
+            final clen = cand.contentLength ?? int.tryParse(uri?.queryParameters['clen'] ?? '');
+            final res = await SystemVolumeBridge.downloadDirectNative(
+              id: dlId,
+              url: cand.url,
+              headers: cand.headers,
+              destPath: pf.path,
+              contentLength: clen,
+              isGoogleVideo: (uri?.host ?? '').contains('googlevideo.com'),
+              stage: 'Descargando video',
+            );
+            if (isCancelled()) return;
+            if (res['ok'] == true && await pf.exists() && await pf.length() > 16384) {
+              ok = true;
+              break;
+            }
+            diagLog.add('VMUX:${res['error'] ?? 'fail'}');
+          }
+          try {
+            if (await pf.exists()) await pf.delete();
+          } catch (_) {}
+        }
+      }
+
+      if (isCancelled()) {
+        final wf = workFile;
+        if (wf != null && await wf.exists()) {
+          try { await wf.delete(); } catch (_) {}
+        }
+        return;
+      }
+
+      final readyWorkFile = workFile;
+      if (!ok || readyWorkFile == null || !await readyWorkFile.exists() || await readyWorkFile.length() <= 16384) {
+        final detail = diagLog.isNotEmpty ? diagLog.take(2).join(' · ') : 'No se encontró video descargable';
+        throw Exception(detail);
+      }
+
+      _setDownloadState(
+        track.path,
+        _DownloadJobState(downloadId: dlId, progress: 0.97, stage: 'Guardando video...'),
+      );
+
+      final fileName = '$baseName.mp4';
+      final nativePath = await SystemVolumeBridge.saveVideoToMovies(
+        srcPath: readyWorkFile.path,
+        fileName: fileName,
+        mime: 'video/mp4',
+        title: titleClean,
+      );
+
+      final String savedFinalPath;
+      if (nativePath != null && nativePath.isNotEmpty && File(nativePath).existsSync()) {
+        savedFinalPath = nativePath;
+      } else {
+        final dir = await _resolveVideoDownloadDirectory();
+        final fallbackPath = '${dir.path}/$fileName';
+        final destFile = File(fallbackPath);
+        if (await destFile.exists()) {
+          await destFile.delete();
+        }
+        await readyWorkFile.copy(fallbackPath);
+        savedFinalPath = fallbackPath;
+      }
+
+      try {
+        if (await readyWorkFile.exists()) await readyWorkFile.delete();
+      } catch (_) {}
+      workFile = null;
+
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final folderName = parentFolderName(savedFinalPath);
+
+      final localVideo = MediaTrack(
+        path: savedFinalPath,
+        title: titleClean,
+        artist: artistClean.isNotEmpty ? artistClean : folderName,
+        folder: folderName,
+        ext: 'MP4',
+        isVideo: true,
+        modifiedMs: nowMs,
+        metadataLoaded: true,
+        isOnline: false,
+        durationMs: track.durationMs,
+      );
+
+      _dlIdToTrackPath.remove(dlId);
+      _setDownloadState(track.path, null);
+      if (mounted) {
+        setState(() {
+          _downloadedOnlineVideoIds[vid] = savedFinalPath;
+          _allTracks.removeWhere((t) => t.path == savedFinalPath);
+          _allTracks.insert(0, localVideo);
+        });
+      }
+
+      await _savePrefs();
+      unawaited(_saveCachedLibrary(_allTracks));
+      _showSnack('Video guardado en Videos ($folderName): ${localVideo.title}');
+    } catch (e) {
+      try {
+        final wf = workFile;
+        if (wf != null && await wf.exists()) {
+          await wf.delete();
+        }
+      } catch (_) {}
+      _dlIdToTrackPath.remove(dlId);
+      _setDownloadState(track.path, null);
+      if (mounted && !isCancelled()) {
+        final msg = e.toString().replaceAll('Exception: ', '').replaceAll(RegExp(r'\s+'), ' ').trim();
+        final brief = msg.length > 68 ? msg.substring(0, 68) : msg;
+        _showSnack('No se pudo descargar el video ($brief)');
+      }
+    }
+  }
+
   // --- Eliminar archivos reales del dispositivo ---
 
   Future<void> _confirmDeleteTrack(MediaTrack track) async {
@@ -5059,6 +5665,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         list.remove(track.path);
       }
       _downloadedOnlineIds.removeWhere((_, p) => p == track.path);
+      _downloadedOnlineVideoIds.removeWhere((_, p) => p == track.path);
     });
 
     await _savePrefs();
@@ -5143,10 +5750,19 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         !roots.contains(_extDownloadsDir)) {
       roots.add(_extDownloadsDir);
     }
+    if (_extVideosDir.isNotEmpty &&
+        Directory(_extVideosDir).existsSync() &&
+        !roots.contains(_extVideosDir)) {
+      roots.add(_extVideosDir);
+    }
     if (_docsDir.isNotEmpty) {
       final appDl = '$_docsDir/downloads';
       if (Directory(appDl).existsSync() && !roots.contains(appDl)) {
         roots.add(appDl);
+      }
+      final appVid = '$_docsDir/videos';
+      if (Directory(appVid).existsSync() && !roots.contains(appVid)) {
+        roots.add(appVid);
       }
     }
     if (Platform.isAndroid) {
@@ -5345,14 +5961,16 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     _savePrefs();
 
     if (track.isVideo) {
-      _playRequestToken++;
+      final reqToken = ++_playRequestToken;
       _cancelBackgroundPrecache();
       await _audioHandler.pause();
       await _disposeVideo();
       _activeVideoQueue = List<MediaTrack>.from(queue.isEmpty ? [track] : queue);
       setState(() {
         _currentTrack = track;
-        _isPlaying = true;
+        _loadingOnlineTrack = false;
+        _loadingOnlineVideo = track.isOnline;
+        _isPlaying = !track.isOnline;
         _showLyricsPanel = false;
         _videoControlsVisible = true;
       });
@@ -5360,26 +5978,108 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       _syncVinylAnimation();
       if (openSheet) _openPlayerSheet();
 
-      final ctrl = VideoPlayerController.file(File(track.path));
-      _videoController = ctrl;
-      try {
-        await ctrl.initialize();
-        await ctrl.setVolume(_effectivePlayerGain);
-        await ctrl.play();
-        ctrl.addListener(() {
-          if (!mounted) return;
-          final val = ctrl.value;
-          if (val.isInitialized &&
-              val.duration > Duration.zero &&
-              val.position >= val.duration - const Duration(milliseconds: 250)) {
-            _nextTrack();
-          } else if (_isPlaying != val.isPlaying) {
-            setState(() => _isPlaying = val.isPlaying);
+      Future<bool> initAndPlayController(VideoPlayerController ctrl) async {
+        try {
+          await ctrl.initialize().timeout(const Duration(seconds: 14));
+          if (reqToken != _playRequestToken || !mounted) {
+            await ctrl.dispose();
+            return false;
           }
-        });
-        if (mounted) setState(() => _isPlaying = true);
+          _videoController = ctrl;
+          await ctrl.setVolume(_effectivePlayerGain);
+          await ctrl.play();
+          ctrl.addListener(() {
+            if (!mounted || _videoController != ctrl) return;
+            final val = ctrl.value;
+            if (val.isInitialized &&
+                val.duration > Duration.zero &&
+                val.position >= val.duration - const Duration(milliseconds: 250)) {
+              _nextTrack();
+            } else if (_isPlaying != val.isPlaying) {
+              setState(() => _isPlaying = val.isPlaying);
+            }
+          });
+          if (mounted && reqToken == _playRequestToken) {
+            setState(() {
+              _loadingOnlineVideo = false;
+              _isPlaying = true;
+            });
+          }
+          return true;
+        } catch (_) {
+          try {
+            await ctrl.dispose();
+          } catch (_) {}
+          return false;
+        }
+      }
+
+      if (!track.isOnline) {
+        final ctrl = VideoPlayerController.file(File(track.path));
+        final okLocal = await initAndPlayController(ctrl);
+        if (!okLocal && mounted && reqToken == _playRequestToken) {
+          setState(() {
+            _loadingOnlineVideo = false;
+            _isPlaying = false;
+          });
+          _showSnack('No se pudo abrir este video.');
+        }
+        return;
+      }
+
+      // Video en linea: si ya esta descargado en Videos, abrir local en 0ms
+      final vid = track.onlineVideoId ?? '';
+      final localSaved = _downloadedOnlineVideoIds[vid];
+      if (localSaved != null && File(localSaved).existsSync()) {
+        final ctrl = VideoPlayerController.file(File(localSaved));
+        if (await initAndPlayController(ctrl)) return;
+      }
+
+      try {
+        final cands = await _resolveOnlineVideoCandidates(track);
+        if (reqToken != _playRequestToken) return;
+        bool started = false;
+        for (final cand in cands.take(3)) {
+          if (reqToken != _playRequestToken) return;
+          String playUrl = cand.url;
+          Map<String, String> playHeaders = cand.headers;
+          if (Platform.isAndroid) {
+            final proxied = await SystemVolumeBridge.prepareVideoStreamProxy(
+              url: cand.url,
+              headers: cand.headers,
+              isHls: cand.isHls,
+            );
+            if (reqToken != _playRequestToken) return;
+            if (proxied != null) {
+              playUrl = proxied;
+              playHeaders = const {};
+            }
+          }
+          final ctrl = VideoPlayerController.networkUrl(
+            Uri.parse(playUrl),
+            httpHeaders: playHeaders,
+          );
+          if (await initAndPlayController(ctrl)) {
+            started = true;
+            break;
+          }
+        }
+        if (!started && mounted && reqToken == _playRequestToken) {
+          _videoCandidatesCache.remove(vid);
+          setState(() {
+            _loadingOnlineVideo = false;
+            _isPlaying = false;
+          });
+          _showSnack('No se pudo cargar este video en línea.');
+        }
       } catch (_) {
-        _showSnack('No se pudo abrir este video.');
+        if (mounted && reqToken == _playRequestToken) {
+          setState(() {
+            _loadingOnlineVideo = false;
+            _isPlaying = false;
+          });
+          _showSnack('No se pudo cargar este video en línea.');
+        }
       }
       return;
     }
@@ -5596,11 +6296,12 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
   }
 
   Future<void> _togglePlayPause() async {
-    if (_loadingOnlineTrack) {
+    if (_loadingOnlineTrack || _loadingOnlineVideo) {
       _playRequestToken++;
       _audioHandler.cancelPendingLoad();
       setState(() {
         _loadingOnlineTrack = false;
+        _loadingOnlineVideo = false;
         _isPlaying = false;
       });
       _syncVinylAnimation();
@@ -5616,7 +6317,10 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     }
     if (_currentTrack!.isVideo) {
       final vc = _videoController;
-      if (vc == null || !vc.value.isInitialized) return;
+      if (vc == null || !vc.value.isInitialized) {
+        await _playTrack(_currentTrack!, _activeVideoQueue, openSheet: true);
+        return;
+      }
       if (vc.value.isPlaying) {
         await vc.pause();
       } else {
@@ -5767,8 +6471,14 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       _exitVideoFullscreen();
     }
     if (_currentTrack != null && _currentTrack!.isVideo) {
+      if (_loadingOnlineVideo) {
+        _playRequestToken++;
+      }
       _videoController?.pause();
-      setState(() => _isPlaying = false);
+      setState(() {
+        _loadingOnlineVideo = false;
+        _isPlaying = false;
+      });
     }
     if (_playerPageIndex != 1 && _playerPageCtrl.hasClients) {
       _playerPageCtrl.jumpToPage(1);
@@ -6981,14 +7691,22 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                       _showAddToPlaylistDialog(track.path);
                     },
                   ),
-                  if (track.isOnline)
+                  if (track.isOnline) ...[
+                    ListTile(
+                      leading: Icon(Icons.ondemand_video_rounded, color: _accent),
+                      title: Text('Ver video en línea', style: TextStyle(color: _text, fontSize: 14)),
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        _playTrack(_asOnlineVideoTrack(track), [_asOnlineVideoTrack(track)], openSheet: true);
+                      },
+                    ),
                     ListTile(
                       leading: Icon(
                         _isOnlineTrackDownloaded(track) ? Icons.download_done_rounded : Icons.download_rounded,
                         color: _accent,
                       ),
                       title: Text(
-                        _isOnlineTrackDownloaded(track) ? 'Ya descargada en Música' : 'Descargar canción (con artista)',
+                        _isOnlineTrackDownloaded(track) ? 'Audio ya en Música' : 'Descargar solo audio (Música)',
                         style: TextStyle(color: _text, fontSize: 14),
                       ),
                       onTap: () {
@@ -6996,6 +7714,21 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                         _downloadOnlineTrack(track);
                       },
                     ),
+                    ListTile(
+                      leading: Icon(
+                        _isOnlineVideoDownloaded(track) ? Icons.download_done_rounded : Icons.videocam_rounded,
+                        color: _accent,
+                      ),
+                      title: Text(
+                        _isOnlineVideoDownloaded(track) ? 'Video ya en Videos' : 'Descargar video (Videos)',
+                        style: TextStyle(color: _text, fontSize: 14),
+                      ),
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        _downloadOnlineVideoTrack(track);
+                      },
+                    ),
+                  ],
                   if (!track.isOnline)
                     ListTile(
                       leading: Icon(Icons.edit_rounded, color: _subtext),
@@ -7790,19 +8523,48 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     );
   }
 
-  Widget _buildActiveTabBody() {
-    switch (_activeTab) {
-      case 0:
-        return _buildMediaListTab(isVideo: false);
-      case 1:
-        return _buildOnlineSearchTab();
-      case 2:
-        return _buildMediaListTab(isVideo: true);
-      case 3:
-        return _buildPrivateTab();
-      default:
-        return _buildSettingsTab();
+  void _switchToTab(int idx, {bool animate = true}) {
+    final target = idx.clamp(0, 4);
+    if (_activeTab != target) {
+      HapticFeedback.selectionClick();
+      FocusScope.of(context).unfocus();
+      setState(() => _activeTab = target);
     }
+    if (_tabPageCtrl.hasClients) {
+      final curPage = (_tabPageCtrl.page ?? _activeTab.toDouble()).round();
+      if (curPage != target) {
+        if (animate) {
+          _tabPageCtrl.animateToPage(
+            target,
+            duration: const Duration(milliseconds: 260),
+            curve: Curves.easeOutCubic,
+          );
+        } else {
+          _tabPageCtrl.jumpToPage(target);
+        }
+      }
+    }
+  }
+
+  Widget _buildActiveTabBody() {
+    return PageView(
+      controller: _tabPageCtrl,
+      physics: const BouncingScrollPhysics(),
+      onPageChanged: (idx) {
+        if (_activeTab != idx) {
+          HapticFeedback.selectionClick();
+          FocusScope.of(context).unfocus();
+          setState(() => _activeTab = idx);
+        }
+      },
+      children: [
+        _buildMediaListTab(isVideo: false),
+        _buildOnlineSearchTab(),
+        _buildMediaListTab(isVideo: true),
+        _buildPrivateTab(),
+        _buildSettingsTab(),
+      ],
+    );
   }
 
   // --- Pestana Buscador de Musica en Linea ---
@@ -7854,7 +8616,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                   onChanged: (_) => setState(() {}),
                   onSubmitted: _searchOnlineMusic,
                   decoration: InputDecoration(
-                    hintText: 'Busca cualquier canción o artista...',
+                    hintText: _onlineVideoMode ? 'Busca cualquier video...' : 'Busca cualquier canción o video...',
                     hintStyle: TextStyle(color: _subtext, fontSize: 13),
                     prefixIcon: Icon(Icons.search_rounded, color: _subtext, size: 20),
                     suffixIcon: _onlineSearchCtrl.text.isNotEmpty
@@ -7903,7 +8665,97 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+
+          // Selector rapido: reproducir como Audio (musica) o como Video en linea
+          Row(
+            children: [
+              Expanded(
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: () {
+                    if (_onlineVideoMode) {
+                      HapticFeedback.selectionClick();
+                      setState(() => _onlineVideoMode = false);
+                    }
+                  },
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 200),
+                    padding: const EdgeInsets.symmetric(vertical: 7),
+                    decoration: BoxDecoration(
+                      color: !_onlineVideoMode ? _accent : _surface,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: !_onlineVideoMode ? _accent : _border,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          Icons.headphones_rounded,
+                          size: 16,
+                          color: !_onlineVideoMode ? Colors.white : _subtext,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Solo audio',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: !_onlineVideoMode ? Colors.white : _text,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: () {
+                    if (!_onlineVideoMode) {
+                      HapticFeedback.selectionClick();
+                      setState(() => _onlineVideoMode = true);
+                    }
+                  },
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 200),
+                    padding: const EdgeInsets.symmetric(vertical: 7),
+                    decoration: BoxDecoration(
+                      color: _onlineVideoMode ? _accent : _surface,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: _onlineVideoMode ? _accent : _border,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          Icons.ondemand_video_rounded,
+                          size: 16,
+                          color: _onlineVideoMode ? Colors.white : _subtext,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Ver video',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: _onlineVideoMode ? Colors.white : _text,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
 
           Expanded(
             child: _searchingOnline
@@ -8081,7 +8933,15 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                               borderRadius: BorderRadius.circular(12),
                               child: InkWell(
                                 borderRadius: BorderRadius.circular(12),
-                                onTap: () => _playTrack(t, _onlineResults, openSheet: true),
+                                onTap: () {
+                                  if (_onlineVideoMode) {
+                                    final vTrack = _asOnlineVideoTrack(t);
+                                    final vQueue = _onlineResults.map(_asOnlineVideoTrack).toList();
+                                    _playTrack(vTrack, vQueue, openSheet: true);
+                                  } else {
+                                    _playTrack(t, _onlineResults, openSheet: true);
+                                  }
+                                },
                                 onLongPress: () => _showTrackOptionsSheet(t),
                                 child: Padding(
                                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -8165,7 +9025,9 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                                         valueListenable: _downloadingProgressNotifier,
                                         builder: (_, progMap, __) {
                                           final job = progMap[t.path];
-                                          final isDone = _isOnlineTrackDownloaded(t);
+                                          final isDone = _onlineVideoMode
+                                              ? _isOnlineVideoDownloaded(t)
+                                              : _isOnlineTrackDownloaded(t);
                                           if (job != null) {
                                             final hasPct = job.progress > 0.0;
                                             final pct = hasPct ? '${(job.progress * 100).round()}%' : '...';
@@ -8209,13 +9071,13 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                                           }
                                           return IconButton(
                                             visualDensity: VisualDensity.compact,
-                                            tooltip: isDone ? 'Descargada' : 'Descargar canción',
+                                            tooltip: 'Descargar audio o video',
                                             icon: Icon(
                                               isDone ? Icons.download_done_rounded : Icons.download_rounded,
                                               size: 20,
                                               color: isDone ? _accent : _subtext,
                                             ),
-                                            onPressed: () => _downloadOnlineTrack(t),
+                                            onPressed: () => _showOnlineDownloadOptionsSheet(t),
                                           );
                                         },
                                       ),
@@ -8925,10 +9787,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                     InkWell(
                       borderRadius: BorderRadius.circular(10),
                       onTap: () {
-                        setState(() {
-                          _musicFilter = 'Top';
-                          _activeTab = 0;
-                        });
+                        setState(() => _musicFilter = 'Top');
+                        _switchToTab(0);
                       },
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -9486,7 +10346,16 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
     ];
 
     return RepaintBoundary(
-      child: Container(
+      child: GestureDetector(
+        onHorizontalDragEnd: (details) {
+          final v = details.primaryVelocity ?? 0.0;
+          if (v < -180 && _activeTab < 4) {
+            _switchToTab(_activeTab + 1);
+          } else if (v > 180 && _activeTab > 0) {
+            _switchToTab(_activeTab - 1);
+          }
+        },
+        child: Container(
       height: 68,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(34),
@@ -9598,12 +10467,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                           return Expanded(
                             child: GestureDetector(
                               behavior: HitTestBehavior.opaque,
-                              onTap: () {
-                                if (_activeTab != it.$1) {
-                                  HapticFeedback.selectionClick();
-                                  setState(() => _activeTab = it.$1);
-                                }
-                              },
+                              onTap: () => _switchToTab(it.$1),
                               child: Column(
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
@@ -9639,6 +10503,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
             ),
           ),
         ),
+      ),
       ),
       ),
     );
@@ -9838,21 +10703,47 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                             _showAddToPlaylistDialog(track.path);
                           },
                         ),
-                        if (track.isOnline)
+                        if (track.isOnline) ...[
+                          ListTile(
+                            leading: Icon(Icons.ondemand_video_rounded, color: acc),
+                            title: Text(
+                              'Ver video en línea',
+                              style: TextStyle(color: _text, fontSize: 14, fontWeight: FontWeight.w500),
+                            ),
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              _playTrack(_asOnlineVideoTrack(track), [_asOnlineVideoTrack(track)], openSheet: true);
+                            },
+                          ),
                           ListTile(
                             leading: Icon(
                               isDownloaded ? Icons.download_done_rounded : Icons.download_rounded,
                               color: acc,
                             ),
                             title: Text(
-                              isDownloaded ? 'Ya descargada en Música' : 'Descargar canción (con portada)',
+                              isDownloaded ? 'Audio ya en Música' : 'Descargar solo audio (Música)',
                               style: TextStyle(color: _text, fontSize: 14, fontWeight: FontWeight.w500),
                             ),
                             onTap: () {
                               Navigator.pop(ctx);
                               _downloadOnlineTrack(track);
                             },
-                          )
+                          ),
+                          ListTile(
+                            leading: Icon(
+                              _isOnlineVideoDownloaded(track) ? Icons.download_done_rounded : Icons.videocam_rounded,
+                              color: acc,
+                            ),
+                            title: Text(
+                              _isOnlineVideoDownloaded(track) ? 'Video ya en Videos' : 'Descargar video (Videos)',
+                              style: TextStyle(color: _text, fontSize: 14, fontWeight: FontWeight.w500),
+                            ),
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              _downloadOnlineVideoTrack(track);
+                            },
+                          ),
+                        ]
                         else ...[
                           ListTile(
                             leading: Icon(Icons.edit_rounded, color: _subtext),
@@ -10813,7 +11704,19 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                         aspectRatio: vc.value.aspectRatio > 0 ? vc.value.aspectRatio : 16 / 9,
                         child: VideoPlayer(vc),
                       )
-                    : CircularProgressIndicator(color: _accent),
+                    : Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          CircularProgressIndicator(color: _accent),
+                          if (_loadingOnlineVideo) ...[
+                            const SizedBox(height: 12),
+                            const Text(
+                              'Cargando video...',
+                              style: TextStyle(color: Colors.white70, fontSize: 12),
+                            ),
+                          ],
+                        ],
+                      ),
               ),
               // Filtro suave de brillo al deslizar el lado izquierdo
               if (_videoBrightness < 0.99)
@@ -10975,13 +11878,72 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                     style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: _text),
                   ),
                 ),
+                if (track.isOnline) ...[
+                  ValueListenableBuilder<Map<String, _DownloadJobState>>(
+                    valueListenable: _downloadingProgressNotifier,
+                    builder: (_, progMap, __) {
+                      final job = progMap[track.path];
+                      if (job != null) {
+                        final hasPct = job.progress > 0.0;
+                        final pct = hasPct ? '${(job.progress * 100).round()}%' : '...';
+                        return InkWell(
+                          borderRadius: BorderRadius.circular(18),
+                          onTap: () => _cancelActiveDownload(track.path),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+                            decoration: BoxDecoration(
+                              color: withA(_accent, 0.20),
+                              borderRadius: BorderRadius.circular(18),
+                              border: Border.all(color: withA(_accent, 0.45)),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    value: hasPct ? job.progress : null,
+                                    strokeWidth: 2.0,
+                                    color: _accent,
+                                  ),
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  pct,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: _accent,
+                                  ),
+                                ),
+                                const SizedBox(width: 3),
+                                Icon(Icons.close_rounded, size: 14, color: _accent),
+                              ],
+                            ),
+                          ),
+                        );
+                      }
+                      final vDone = _isOnlineVideoDownloaded(track);
+                      return _buildGlassCircleButton(
+                        icon: vDone ? Icons.download_done_rounded : Icons.download_rounded,
+                        size: 40,
+                        iconSize: 20,
+                        active: vDone,
+                        accentOverride: _accent,
+                        onTap: () => _showOnlineDownloadOptionsSheet(track),
+                      );
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                ],
                 _buildGlassCircleButton(
                   icon: isFav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
                   size: 40,
                   iconSize: 20,
                   active: isFav,
                   accentOverride: _accent,
-                  onTap: () => _toggleFavorite(track.path),
+                  onTap: () => _toggleFavorite(track.path, track: track),
                 ),
                 const SizedBox(width: 8),
                 _buildGlassCircleButton(
