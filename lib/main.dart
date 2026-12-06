@@ -640,6 +640,10 @@ class RelaxAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
     await player.setLoopMode(repeat ? LoopMode.one : LoopMode.off);
   }
 
+  void resetPositionDisplay() {
+    _posController.add(Duration.zero);
+  }
+
   Future<void> applyEqualizerToBoth({
     required bool enabled,
     required double loudnessGain,
@@ -696,7 +700,7 @@ class RelaxAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
     Future<Duration?> loadInto(AudioPlayer target) async {
       if (loadToken != _loadGen) return null;
       if (localFilePath != null && localFilePath.isNotEmpty) {
-        return target.setFilePath(localFilePath);
+        return target.setFilePath(localFilePath, initialPosition: Duration.zero);
       }
       if (onlineStreams != null && onlineStreams.isNotEmpty) {
         Object? lastErr;
@@ -731,6 +735,7 @@ class RelaxAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
                 .setUrl(
                   playUrl,
                   headers: playHeaders,
+                  initialPosition: Duration.zero,
                 )
                 .timeout(const Duration(seconds: 8));
           } catch (e) {
@@ -744,7 +749,7 @@ class RelaxAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
         if (loadToken != _loadGen) return null;
         throw lastErr ?? Exception('No se pudo abrir el audio en línea');
       }
-      return target.setFilePath(path);
+      return target.setFilePath(path, initialPosition: Duration.zero);
     }
 
     if (queueItems.isNotEmpty) {
@@ -768,6 +773,9 @@ class RelaxAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
         }
         if (dur != null && dur > Duration.zero) {
           mediaItem.add(currentItem.copyWith(duration: dur));
+        }
+        if (incoming.position > const Duration(milliseconds: 250)) {
+          await incoming.seek(Duration.zero);
         }
         await incoming.setSpeed(speed);
         await incoming.setLoopMode(repeatOne ? LoopMode.one : LoopMode.off);
@@ -809,11 +817,15 @@ class RelaxAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
       }
     }
 
-    // Cambio manual instantaneo
+    // Cambio manual instantaneo (siempre arranca desde 0:00)
     _cancelCrossfade(stopStandby: true);
     final active = player;
+    _posController.add(Duration.zero);
     final dur = await loadInto(active);
     if (loadToken != _loadGen) return;
+    if (active.position > const Duration(milliseconds: 250)) {
+      await active.seek(Duration.zero);
+    }
     if (dur != null && dur > Duration.zero) {
       mediaItem.add(currentItem.copyWith(duration: dur));
     }
@@ -821,6 +833,7 @@ class RelaxAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
     await active.setSpeed(speed);
     await active.setLoopMode(repeatOne ? LoopMode.one : LoopMode.off);
 
+    _posController.add(Duration.zero);
     unawaited(active.play());
     _playingController.add(true);
     _broadcastState(active.playbackEvent, forcePlaying: true);
@@ -1057,23 +1070,59 @@ class CoverColorExtractor {
       final bucketG = List<double>.filled(12, 0.0);
       final bucketB = List<double>.filled(12, 0.0);
 
+      final mutedWeight = List<double>.filled(12, 0.0);
+      final mutedR = List<double>.filled(12, 0.0);
+      final mutedG = List<double>.filled(12, 0.0);
+      final mutedB = List<double>.filled(12, 0.0);
+
+      int visibleCount = 0;
+      int colorfulCount = 0;
+      int mutedCount = 0;
+      int midMonoCount = 0;
+      double allR = 0.0, allG = 0.0, allB = 0.0;
+      double midR = 0.0, midG = 0.0, midB = 0.0;
+
       for (int i = 0; i + 3 < data.length; i += 4) {
         final a = data[i + 3];
-        if (a < 180) continue;
+        if (a < 64) continue;
         final r = data[i];
         final g = data[i + 1];
         final b = data[i + 2];
+        visibleCount++;
+        allR += r;
+        allG += g;
+        allB += b;
+
         final hsl = HSLColor.fromColor(Color.fromARGB(255, r, g, b));
-        if (hsl.lightness < 0.12 || hsl.lightness > 0.88 || hsl.saturation < 0.16) {
-          continue;
+        if (hsl.lightness >= 0.08 && hsl.lightness <= 0.92) {
+          midMonoCount++;
+          midR += r;
+          midG += g;
+          midB += b;
         }
-        final score = (hsl.saturation * hsl.saturation) * (1.0 - (hsl.lightness - 0.5).abs());
-        final idx = ((hsl.hue / 30.0).floor()) % 12;
-        bucketWeight[idx] += score;
-        bucketR[idx] += r * score;
-        bucketG[idx] += g * score;
-        bucketB[idx] += b * score;
+
+        if (hsl.lightness >= 0.10 && hsl.lightness <= 0.90 && hsl.saturation >= 0.16) {
+          colorfulCount++;
+          final score = (hsl.saturation * hsl.saturation) * (1.0 - (hsl.lightness - 0.5).abs());
+          final idx = ((hsl.hue / 30.0).floor()) % 12;
+          bucketWeight[idx] += score;
+          bucketR[idx] += r * score;
+          bucketG[idx] += g * score;
+          bucketB[idx] += b * score;
+        } else if (hsl.lightness >= 0.04 && hsl.lightness <= 0.96 && hsl.saturation >= 0.10) {
+          mutedCount++;
+          final score = hsl.saturation * (1.0 - (hsl.lightness - 0.5).abs() * 0.7);
+          final idx = ((hsl.hue / 30.0).floor()) % 12;
+          mutedWeight[idx] += score;
+          mutedR[idx] += r * score;
+          mutedG[idx] += g * score;
+          mutedB[idx] += b * score;
+        }
       }
+
+      Color chosen;
+      final minColorful = max(8, (visibleCount * 0.035).round());
+      final minMuted = max(12, (visibleCount * 0.08).round());
 
       int bestIdx = -1;
       double bestW = 0.0;
@@ -1083,25 +1132,68 @@ class CoverColorExtractor {
           bestIdx = i;
         }
       }
-      if (bestIdx < 0 || bestW <= 0) return null;
 
-      final avgColor = Color.fromARGB(
-        255,
-        (bucketR[bestIdx] / bestW).round().clamp(0, 255),
-        (bucketG[bestIdx] / bestW).round().clamp(0, 255),
-        (bucketB[bestIdx] / bestW).round().clamp(0, 255),
-      );
-      final normalized = HSLColor.fromColor(avgColor);
-      final vibrant = normalized
-          .withSaturation(normalized.saturation.clamp(0.48, 0.84))
-          .withLightness(normalized.lightness.clamp(0.44, 0.58))
-          .toColor();
+      if (bestIdx >= 0 && bestW > 0 && colorfulCount >= minColorful) {
+        final avgColor = Color.fromARGB(
+          255,
+          (bucketR[bestIdx] / bestW).round().clamp(0, 255),
+          (bucketG[bestIdx] / bestW).round().clamp(0, 255),
+          (bucketB[bestIdx] / bestW).round().clamp(0, 255),
+        );
+        final normalized = HSLColor.fromColor(avgColor);
+        chosen = normalized
+            .withSaturation(normalized.saturation.clamp(0.48, 0.84))
+            .withLightness(normalized.lightness.clamp(0.44, 0.58))
+            .toColor();
+      } else {
+        int bestMutedIdx = -1;
+        double bestMutedW = 0.0;
+        for (int i = 0; i < 12; i++) {
+          if (mutedWeight[i] > bestMutedW) {
+            bestMutedW = mutedWeight[i];
+            bestMutedIdx = i;
+          }
+        }
+
+        if (bestMutedIdx >= 0 && bestMutedW > 0 && mutedCount >= minMuted) {
+          final avgMuted = Color.fromARGB(
+            255,
+            (mutedR[bestMutedIdx] / bestMutedW).round().clamp(0, 255),
+            (mutedG[bestMutedIdx] / bestMutedW).round().clamp(0, 255),
+            (mutedB[bestMutedIdx] / bestMutedW).round().clamp(0, 255),
+          );
+          final normMuted = HSLColor.fromColor(avgMuted);
+          chosen = normMuted
+              .withSaturation(normMuted.saturation.clamp(0.18, 0.52))
+              .withLightness(normMuted.lightness.clamp(0.42, 0.58))
+              .toColor();
+        } else if (visibleCount > 0) {
+          // Portada en blanco y negro, escala de grises, negra o blanca:
+          // SIEMPRE toma su tono gris/monocromo real (nunca regresa al color predeterminado)
+          final useMid = midMonoCount >= max(6, (visibleCount * 0.15).round());
+          final denom = (useMid ? midMonoCount : visibleCount).toDouble();
+          final avgMono = Color.fromARGB(
+            255,
+            ((useMid ? midR : allR) / denom).round().clamp(0, 255),
+            ((useMid ? midG : allG) / denom).round().clamp(0, 255),
+            ((useMid ? midB : allB) / denom).round().clamp(0, 255),
+          );
+          final monoHsl = HSLColor.fromColor(avgMono);
+          final mappedLightness = (0.42 + (monoHsl.lightness.clamp(0.0, 1.0) * 0.22)).clamp(0.42, 0.64);
+          chosen = monoHsl
+              .withSaturation(monoHsl.saturation.clamp(0.0, 0.12))
+              .withLightness(mappedLightness)
+              .toColor();
+        } else {
+          chosen = const Color(0xFF82828A);
+        }
+      }
 
       if (_cache.length > 60) _cache.clear();
-      _cache[imagePath] = vibrant;
-      return vibrant;
+      _cache[imagePath] = chosen;
+      return chosen;
     } catch (_) {
-      return null;
+      return const Color(0xFF82828A);
     }
   }
 
@@ -2169,7 +2261,6 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
       if (!restored.isOnline && !File(restored.path).existsSync()) return;
 
       _applyOverrideToTrack(restored);
-      final posMs = prefs.getInt('last_position_ms') ?? 0;
       final qPaths = prefs.getStringList('last_queue_paths') ?? [];
       final byPath = {for (final t in _getCombinedAudioPool()) t.path: t};
       final q = <MediaTrack>[];
@@ -2186,7 +2277,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         _currentTrack = restored;
         _activeAudioQueue = q;
         _isPlaying = false;
-        _restoredSeekMs = posMs > 1500 ? posMs : 0;
+        _restoredSeekMs = 0;
       });
       unawaited(_refreshDynamicColorFor(restored));
       unawaited(_loadLyricsForTrack(restored));
@@ -6180,6 +6271,8 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
         _lastScrolledLyricIdx = -1;
       });
     }
+    _restoredSeekMs = 0;
+    _audioHandler.resetPositionDisplay();
     _syncVinylAnimation();
     unawaited(_refreshDynamicColorFor(track));
     unawaited(_loadLyricsForTrack(track));
@@ -6293,13 +6386,7 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
 
       if (reqToken != _playRequestToken) return;
 
-      if (_restoredSeekMs > 1500) {
-        final seekTarget = Duration(milliseconds: _restoredSeekMs);
-        _restoredSeekMs = 0;
-        unawaited(_audioHandler.seek(seekTarget));
-      } else {
-        _restoredSeekMs = 0;
-      }
+      _restoredSeekMs = 0;
 
       if (mounted && reqToken == _playRequestToken) {
         setState(() {
@@ -7576,6 +7663,13 @@ class _RelaxHomeScreenState extends State<RelaxHomeScreen>
                                     );
                                   }
                                   if (_currentTrack?.path == track.path) {
+                                    if (!identical(_currentTrack, track)) {
+                                      setState(() {
+                                        _currentTrack!.title = track.title;
+                                        _currentTrack!.artist = track.artist;
+                                        _currentTrack!.coverPath = track.coverPath;
+                                      });
+                                    }
                                     final Uri? art = (track.coverPath != null && File(track.coverPath!).existsSync())
                                         ? Uri.file(track.coverPath!)
                                         : _defaultLogoUri;
